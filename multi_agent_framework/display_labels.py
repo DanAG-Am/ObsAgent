@@ -133,14 +133,14 @@ def display_answer(text: str) -> str:
     return re.sub(r"`([A-Za-z][A-Za-z0-9_]*)`", inline_code, text)
 
 
-def display_trace_value(value: Any, parent: str = "") -> Any:
+def display_value(value: Any, parent: str = "") -> Any:
     if isinstance(value, dict):
         return {
-            FIELD_LABELS.get(key, key): display_trace_value(item, key)
+            FIELD_LABELS.get(key, key): display_value(item, key)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [display_trace_value(item, parent) for item in value]
+        return [display_value(item, parent) for item in value]
     if isinstance(value, str):
         if parent in {"group_by", "metric"}:
             return FIELD_LABELS.get(value, value)

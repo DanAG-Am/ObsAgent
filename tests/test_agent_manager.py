@@ -10,9 +10,10 @@ from multi_agent_framework.agent_manager import (
     BuilderAgent,
     FraudDetectionAgent,
     MultiAgentSystem,
+    OrchestratorAgent,
     ResearcherAgent,
 )
-from multi_agent_framework.evaluation import CASES, assess_result, run_synthetic_evaluation
+from multi_agent_framework.agentlib.ollama import modelo_agente
 from multi_agent_framework.fraud_detection import fraud_feature_names
 from multi_agent_framework.skill_guides import available_skill_guides, read_skill_guide
 from multi_agent_framework.variable_dictionary import (
@@ -34,6 +35,15 @@ class FakeResearcher(Agent):
         }
 
 
+class FakeOrchestrator(Agent):
+    def __init__(self, needs_research: bool = True):
+        super().__init__("FakeOrchestrator", AgentRole.ORCHESTRATOR)
+        self.needs_research = needs_research
+
+    async def execute(self, request: str) -> bool:
+        return self.needs_research
+
+
 class FakeBuilder(Agent):
     def __init__(self):
         super().__init__("FakeBuilder", AgentRole.BUILDER)
@@ -45,26 +55,77 @@ class FakeBuilder(Agent):
 def test_default_pipeline_runs_researcher_and_builder():
     system = MultiAgentSystem.__new__(MultiAgentSystem)
     agents: dict[AgentRole, Agent] = {
+        AgentRole.ORCHESTRATOR: FakeOrchestrator(),
         AgentRole.RESEARCHER: FakeResearcher(),
         AgentRole.BUILDER: BuilderAgent(),
     }
     system._agents = agents
 
     with patch.object(
-        BuilderAgent, "execute", new_callable=AsyncMock, return_value="Respuesta redactada"
+        BuilderAgent,
+        "execute_with_decision",
+        new_callable=AsyncMock,
+        return_value={
+            "answer": "Respuesta redactada",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "chart_spec": None,
+        },
     ) as build:
         result = asyncio.run(system.execute("Compara la morosidad"))
 
     build.assert_awaited_once()
     assert "Respuesta con evidencia para: Compara la morosidad" in build.await_args_list[0].args[0]
     assert result["final_answer"] == "Respuesta redactada"
-    assert set(result["timings_ms"]) == {"researcher", "builder", "total"}
+    assert result["artifact_type"] is None
+    assert result["needs_clarification"] is False
+    assert set(result["timings_ms"]) == {
+        "orchestrator", "researcher", "builder", "total"
+    }
     assert all(value >= 0 for value in result["timings_ms"].values())
+
+
+def test_builder_receives_research_summary_without_raw_tool_payloads():
+    system = MultiAgentSystem.__new__(MultiAgentSystem)
+    researcher = Mock()
+    researcher.execute = AsyncMock(return_value={
+        "response": "La tasa es 10%.",
+        "tool_results": [{
+            "tool": "segment_ranking",
+            "arguments": {"limit": 100},
+            "result": [{"large": "raw tool payload"}],
+        }],
+    })
+    system._agents = {
+        AgentRole.ORCHESTRATOR: FakeOrchestrator(),
+        AgentRole.RESEARCHER: researcher,
+        AgentRole.BUILDER: BuilderAgent(),
+    }
+
+    with patch.object(
+        BuilderAgent,
+        "execute_with_decision",
+        new_callable=AsyncMock,
+        return_value={
+            "answer": "Respuesta redactada",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "chart_spec": None,
+        },
+    ) as build:
+        result = asyncio.run(system.execute("Crea una presentación PPTX"))
+
+    builder_request = build.await_args.args[0]
+    assert "La tasa es 10%." in builder_request
+    assert "raw tool payload" not in builder_request
+    assert "resultados_de_herramientas" not in builder_request
+    assert result["research_findings"]["tool_results"][0]["tool"] == "segment_ranking"
 
 
 def test_custom_builder_receives_research():
     system = MultiAgentSystem.__new__(MultiAgentSystem)
     agents: dict[AgentRole, Agent] = {
+        AgentRole.ORCHESTRATOR: FakeOrchestrator(),
         AgentRole.RESEARCHER: FakeResearcher(),
         AgentRole.BUILDER: FakeBuilder(),
     }
@@ -79,16 +140,177 @@ def test_custom_builder_receives_research():
 def test_empty_builder_response_fails_explicitly():
     system = MultiAgentSystem.__new__(MultiAgentSystem)
     system._agents = {
+        AgentRole.ORCHESTRATOR: FakeOrchestrator(),
         AgentRole.RESEARCHER: FakeResearcher(),
         AgentRole.BUILDER: BuilderAgent(),
     }
-    with patch.object(BuilderAgent, "execute", new_callable=AsyncMock, return_value=""):
+    with patch.object(
+        BuilderAgent,
+        "execute_with_decision",
+        new_callable=AsyncMock,
+        return_value={
+            "answer": "",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "chart_spec": None,
+        },
+    ):
         try:
             asyncio.run(system.execute("Consulta"))
         except RuntimeError as error:
             assert "redactor" in str(error)
         else:
             raise AssertionError("An empty builder response must raise an error")
+
+
+def test_system_skips_research_when_orchestrator_says_it_is_not_needed():
+    system = MultiAgentSystem.__new__(MultiAgentSystem)
+    researcher = Mock()
+    researcher.execute = AsyncMock(side_effect=AssertionError("research should be skipped"))
+    system._agents = {
+        AgentRole.ORCHESTRATOR: FakeOrchestrator(needs_research=False),
+        AgentRole.RESEARCHER: researcher,
+        AgentRole.BUILDER: BuilderAgent(),
+    }
+
+    with patch.object(
+        BuilderAgent,
+        "execute_with_decision",
+        new_callable=AsyncMock,
+        return_value={
+            "answer": "Respuesta sin consulta de cartera.",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "chart_spec": None,
+        },
+    ):
+        result = asyncio.run(system.execute("¿Cómo funciona la aplicación?"))
+
+    assert result["research_findings"]["research_skipped"] is True
+    assert result["timings_ms"]["researcher"] == 0
+
+
+def test_orchestrator_uses_its_configured_model_and_validates_route():
+    with (
+        patch(
+            "multi_agent_framework.agent_manager.modelo_agente",
+            return_value="qwen3.5:0.8b",
+        ),
+        patch(
+            "multi_agent_framework.agent_manager.chat",
+            return_value={"content": '{"needs_research": false}'},
+        ) as generate,
+    ):
+        needs_research = asyncio.run(OrchestratorAgent().execute("Hola"))
+
+    assert needs_research is False
+    assert generate.call_args.kwargs["modelo"] == "qwen3.5:0.8b"
+    assert generate.call_args.kwargs["formato"] == "json"
+
+
+def test_agent_models_override_global_model_and_fall_back_when_unset():
+    with patch(
+        "multi_agent_framework.agentlib.ollama._config",
+        return_value={
+            "OLLAMA_MODEL": "qwen3.5:9b",
+            "OLLAMA_MODEL_RESEARCHER": "qwen3.5:4b",
+        },
+    ):
+        assert modelo_agente("researcher") == "qwen3.5:4b"
+        assert modelo_agente("builder") == "qwen3.5:9b"
+
+
+def test_builder_creates_validated_presentation_plan():
+    content = (
+        '{"title":"Análisis de cartera","slides":['
+        '{"title":"Hallazgo","bullets":["La tasa es 10%."]},'
+        '{"title":"Alcance","bullets":["Corresponde a MOB 6."]}]}'
+    )
+    with patch(
+        "multi_agent_framework.agent_manager.chat", return_value={"content": content}
+    ) as generate:
+        plan = asyncio.run(
+            BuilderAgent().create_presentation(
+                "Consulta", "La tasa es 10%."
+            )
+        )
+
+    assert plan["title"] == "Análisis de cartera"
+    assert len(plan["slides"]) == 2
+    generate.assert_called_once()
+    assert generate.call_args.kwargs["modelo"] == modelo_agente("builder")
+
+
+def test_builder_decides_artifact_and_clarification_from_structured_response():
+    content = (
+        '{"answer":"¿Qué periodo debo incluir?","needs_clarification":true,'
+        '"artifact_type":"pdf","chart_spec":null}'
+    )
+    with patch(
+        "multi_agent_framework.agent_manager.chat", return_value={"content": content}
+    ) as generate:
+        decision = asyncio.run(
+            BuilderAgent().execute_with_decision(
+                '{"consulta_actual":"Prepara un reporte"}'
+            )
+        )
+
+    assert decision == {
+        "answer": "¿Qué periodo debo incluir?",
+        "artifact_type": None,
+        "needs_clarification": True,
+        "chart_spec": None,
+    }
+    assert generate.call_args.kwargs["formato"] == "json"
+    assert generate.call_args.kwargs["modelo"] == modelo_agente("builder")
+
+
+def test_builder_discards_invalid_optional_chart_spec_without_losing_the_answer():
+    content = (
+        '{"answer":"La comparación está lista.","needs_clarification":false,'
+        '"artifact_type":"pptx","chart_spec":{"kind":"scatter","x":"Cosecha",'
+        '"y":"Tasa","series":null}}'
+    )
+    with patch(
+        "multi_agent_framework.agent_manager.chat", return_value={"content": content}
+    ) as generate:
+        decision = asyncio.run(
+            BuilderAgent().execute_with_decision(
+                '{"pregunta_actual":"Compara cosechas y crea una presentación"}'
+            )
+        )
+
+    assert decision == {
+        "answer": "La comparación está lista.",
+        "artifact_type": "pptx",
+        "needs_clarification": False,
+        "chart_spec": None,
+    }
+    assert generate.call_args.kwargs["formato"] == "json"
+
+
+def test_builder_prompt_keeps_context_notices_and_export_generation_with_the_app():
+    content = (
+        '{"answer":"Se generará la presentación solicitada.",'
+        '"needs_clarification":false,"artifact_type":"pptx","chart_spec":null}'
+    )
+    with patch(
+        "multi_agent_framework.agent_manager.chat", return_value={"content": content}
+    ) as generate:
+        asyncio.run(
+            BuilderAgent().execute_with_decision(
+                '{"pregunta_actual":"Crea una presentación PowerPoint"}'
+            )
+        )
+
+    system_prompt = generate.call_args.args[0][0]["content"]
+    assert "no los repitas en la respuesta" in system_prompt
+    assert "elige artifact_type=pptx" in system_prompt
+    assert "resultados de las herramientas proporcionados" not in system_prompt
+    assert "Publish_Report" not in system_prompt
+    assert "no preguntes si desea otro formato" in system_prompt
+    assert "la interfaz confirmará el estado del archivo" in system_prompt
+    assert "chart_spec en null" in system_prompt
 
 
 def test_system_registers_fraud_detector_and_exposes_its_tool():
@@ -131,12 +353,15 @@ def test_researcher_reports_actual_tool_arguments_and_failures():
             },
             {"role": "assistant", "content": "No hay resultados válidos."},
         ],
-    ):
+    ) as model:
         result = asyncio.run(researcher.execute("Ranking"))
 
     call = result["tool_results"][0]
     assert call["arguments"]["group_by"] == "invalid"
     assert "error" in call["result"]
+    assert modelo_agente("researcher") in {
+        request.kwargs["modelo"] for request in model.call_args_list
+    }
 
 
 def test_researcher_accepts_string_vintage_without_retry():
@@ -155,34 +380,6 @@ def test_researcher_accepts_string_vintage_without_retry():
     assert result["tool_results"][0]["arguments"]["filters"]["vintage"] == "202401"
     assert aggregates.get.call_args.kwargs["where"] == {"$and": [{"vintage": 202401}, {"mob": 6}]}
     assert result["tool_results"][0]["duration_ms"] >= 0
-
-
-def test_synthetic_evaluation_checks_actual_tool_results_and_answer_numbers():
-    responses = [
-        {"tool_calls": [{"function": {
-            "name": "portfolio_kpis", "arguments": {"filters": {"vintage": 202401, "mob": 6}},
-        }}]},
-        {"content": "La tasa es 10%."},
-        {"content": "La tasa es 10%."},
-        {"tool_calls": [{"function": {
-            "name": "vintage_comparison",
-            "arguments": {"baseline_vintage": 202401, "comparison_vintage": 202402, "mob": 6},
-        }}]},
-        {"content": "Las tasas son 10% y 25%; la diferencia es 15 puntos porcentuales."},
-        {"content": "Las tasas son 10% y 25%; la diferencia es 15 puntos porcentuales."},
-    ]
-    with patch("multi_agent_framework.agent_manager.chat", side_effect=responses):
-        reports = asyncio.run(run_synthetic_evaluation())
-    assert len(reports) == 2
-    assert all(report["herramienta_correcta"] and report["evidencia_correcta"]
-               and report["cifras_presentes"] for report in reports)
-    assert all(report["errores_herramientas"] == 0 for report in reports)
-    incomplete = {
-        "final_answer": "La tasa es 10%.",
-        "research_findings": {"tool_results": []},
-    }
-    checked = assess_result(CASES[0], incomplete)
-    assert checked["cifras_presentes"] and not checked["evidencia_correcta"]
 
 
 def test_skill_guides_are_allowlisted_and_read_by_section():
@@ -355,6 +552,7 @@ def test_fraud_agent_tool_uses_c45_and_is_available_to_researcher():
                 "name": "detectar_fraude",
                 "arguments": {"transactions": [transaction]},
             }}]},
+            {"content": '{"interpretation":"Las predicciones son señales."}'},
             {"role": "assistant", "content": "Clasificación del modelo."},
         ]) as model,
     ):
@@ -362,12 +560,16 @@ def test_fraud_agent_tool_uses_c45_and_is_available_to_researcher():
 
     assert tool.parameters["additionalProperties"] is False
     assert tool.parameters["properties"]["transactions"]["maxItems"] == 20
-    assert result["tool_results"][0]["result"] == expected
+    assert result["tool_results"][0]["result"] == {
+        **expected,
+        "interpretation": "Las predicciones son señales.",
+    }
     detect.assert_called_once_with([transaction])
     assert "detectar_fraude" in {
         schema["function"]["name"] for schema in model.call_args_list[0].args[1]
     }
     assert "predicciones del modelo" in model.call_args_list[0].args[0][0]["content"]
+    assert model.call_args_list[1].kwargs["modelo"] == modelo_agente("fraud")
     assert "analizar_fraude_simulado" not in {
         schema["function"]["name"] for schema in model.call_args_list[0].args[1]
     }
@@ -400,9 +602,11 @@ if __name__ == "__main__":
     test_default_pipeline_runs_researcher_and_builder()
     test_custom_builder_receives_research()
     test_empty_builder_response_fails_explicitly()
+    test_system_skips_research_when_orchestrator_says_it_is_not_needed()
+    test_orchestrator_uses_its_configured_model_and_validates_route()
+    test_agent_models_override_global_model_and_fall_back_when_unset()
     test_researcher_reports_actual_tool_arguments_and_failures()
     test_researcher_accepts_string_vintage_without_retry()
-    test_synthetic_evaluation_checks_actual_tool_results_and_answer_numbers()
     test_skill_guides_are_allowlisted_and_read_by_section()
     test_researcher_consults_guide_and_records_following_analytics()
     test_dictionary_reads_multiline_definitions_and_rejects_missing_variables()

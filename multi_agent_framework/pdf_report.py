@@ -1,11 +1,9 @@
-"""Generate local, explicitly unverified PDF drafts from chat evidence."""
+"""Generate local PDF reports from chat responses."""
 
 from __future__ import annotations
 
-import json
 from io import BytesIO
 from pathlib import Path
-from typing import Any
 from xml.sax.saxutils import escape
 
 import reportlab
@@ -16,7 +14,10 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import Image as ReportLabImage
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+from .brand_assets import banamex_logo_png
 
 
 FONT_NAME = "ObsAgentVera"
@@ -26,30 +27,21 @@ if FONT_NAME not in pdfmetrics.getRegisteredFontNames():
     )
 
 
-def build_draft_pdf(question: str, answer: str, trace: dict[str, Any]) -> bytes:
-    """Create a test draft; no claim in it is marked as verified."""
+def build_pdf_report(question: str, answer: str) -> bytes:
     sections = [
         ("Pregunta", question),
         ("Respuesta del agente", answer),
-        (
-            "Trazabilidad",
-            json.dumps(trace, ensure_ascii=False, indent=2, default=str),
-        ),
     ]
-    warning = (
-        "BORRADOR DE PRUEBA - NO VERIFICADO. "
-        "Los datos y las conclusiones no se han verificado automáticamente."
-    )
     font = pdfmetrics.getFont(FONT_NAME)
     supported = font.face.charWidths
-    for text in [warning, *(content for _, content in sections)]:
+    for text in [content for _, content in sections]:
         unsupported = sorted({
             char for char in text
             if char not in "\n\r\t" and ord(char) not in supported
         })
         if unsupported:
             raise ValueError(
-                "El PDF de prueba no admite estos caracteres: "
+                "El PDF no admite estos caracteres: "
                 + ", ".join(f"U+{ord(char):04X}" for char in unsupported)
             )
 
@@ -61,13 +53,10 @@ def build_draft_pdf(question: str, answer: str, trace: dict[str, Any]) -> bytes:
         "body", fontName=FONT_NAME, fontSize=9, leading=13,
         alignment=TA_LEFT, wordWrap="CJK",
     )
-    alert = ParagraphStyle(
-        "alert", parent=body, textColor=colors.HexColor("#A00028"), spaceAfter=12,
-    )
-    story = [
-        Paragraph("ObsAgent - reporte de prueba", heading),
-        Paragraph(escape(warning), alert),
-    ]
+    logo = ReportLabImage(BytesIO(banamex_logo_png()))
+    logo.drawWidth = 55 * mm
+    logo.drawHeight = logo.drawWidth * logo.imageHeight / logo.imageWidth
+    story = [logo, Spacer(1, 3 * mm), Paragraph("ObsAgent - reporte", heading)]
     for title, text in sections:
         story.append(Paragraph(escape(title), heading))
         for line in text.splitlines() or [""]:
@@ -75,7 +64,7 @@ def build_draft_pdf(question: str, answer: str, trace: dict[str, Any]) -> bytes:
         story.append(Spacer(1, 4 * mm))
 
     buffer = BytesIO()
-    SimpleDocTemplate(buffer, title="ObsAgent - reporte de prueba").build(story)
+    SimpleDocTemplate(buffer, title="ObsAgent - reporte").build(story)
     data = buffer.getvalue()
     if not PdfReader(BytesIO(data), strict=True).pages:
         raise ValueError("No se pudo validar el PDF generado.")

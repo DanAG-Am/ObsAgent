@@ -8,13 +8,39 @@ from multi_agent_framework.excel_report import build_chat_excel, build_dashboard
 def test_chat_excel_preserves_long_text_and_treats_formulas_as_text():
     question = "=HYPERLINK(\"https://example.invalid\",\"click\")"
     answer = "A" * 32001
-    data = build_chat_excel(question, answer, {"tool_results": []})
+    data = build_chat_excel(question, answer)
     workbook = load_workbook(BytesIO(data), data_only=False)
     sheet = workbook["Respuesta"]
-    assert sheet["B3"].value == question
-    assert sheet["B3"].data_type == "s"
-    assert sheet["B4"].value + sheet["B5"].value == answer
-    assert "NO VERIFICADO" in sheet["B2"].value
+    assert workbook.sheetnames == ["Respuesta"]
+    assert sheet["B2"].value == question
+    assert sheet["B2"].data_type == "s"
+    assert sheet["B3"].value + sheet["B4"].value == answer
+    assert all("NO VERIFICADO" not in str(value) for row in sheet.values for value in row)
+    assert len(sheet._images) == 1
+    workbook.close()
+
+
+def test_chat_excel_exports_tabular_rows_and_requested_chart():
+    chart = {
+        "kind": "bar",
+        "data": [{"product": "A", "rate": 10.0}],
+        "x": "product",
+        "y": "rate",
+        "alt": "rate by product",
+    }
+    data = build_chat_excel(
+        "Create a chart",
+        "Rate is 10%.",
+        chart=chart,
+        rows=[{"product": "A", "rate": 10.0}],
+    )
+    workbook = load_workbook(BytesIO(data), data_only=False)
+
+    assert workbook.sheetnames == ["Respuesta", "Datos", "Gráfica"]
+    assert workbook.active.title == "Gráfica"
+    assert workbook["Datos"]["A2"].value == "A"
+    assert workbook["Gráfica"]._charts[0].title.tx.rich.p[0].r[0].t == "rate"
+    assert len(workbook["Gráfica"]._images) == 1
     workbook.close()
 
 
@@ -25,9 +51,11 @@ def test_dashboard_excel_preserves_null_zero_and_percent_units():
     ]
     data = build_dashboard_excel("Tasa", 0.0, 0, 202401, 0, rows, [], "rate", True)
     workbook = load_workbook(BytesIO(data))
+    assert workbook["Resumen"]["B3"].value == 0
+    assert len(workbook["Resumen"]._images) == 1
+    assert len(workbook["Gráficas"]._images) == 1
     assert workbook["Resumen"]["B4"].value == 0
-    assert workbook["Resumen"]["B5"].value == 0
-    assert workbook["Resumen"]["B5"].number_format == "0.00%"
+    assert workbook["Resumen"]["B4"].number_format == "0.00%"
     assert workbook["Evolución"]["C2"].value is None
     assert workbook["Evolución"]["C3"].value == 0.125
     assert workbook["Evolución"]["C3"].number_format == "0.00%"
@@ -50,8 +78,8 @@ def test_dashboard_excel_charts_reference_separate_cohorts_and_ranking():
     )
     workbook = load_workbook(BytesIO(data))
     assert workbook.active.title == "Gráficas"
-    assert workbook["Resumen"]["B10"].value == "Producto: A"
-    assert workbook["Gráficas"]["B6"].value == "Producto: A"
+    assert workbook["Resumen"]["B9"].value == "Producto: A"
+    assert workbook["Gráficas"]["B5"].value == "Producto: A"
     evolution = workbook["Evolución"]
     assert [(evolution.cell(i, 1).value, evolution.cell(i, 2).value) for i in range(2, 5)] == [
         (202401, 0), (202401, 1), (202402, 2),
@@ -84,6 +112,7 @@ def test_dashboard_excel_keeps_monetary_chart_units_and_skips_empty_series():
 
 if __name__ == "__main__":
     test_chat_excel_preserves_long_text_and_treats_formulas_as_text()
+    test_chat_excel_exports_tabular_rows_and_requested_chart()
     test_dashboard_excel_preserves_null_zero_and_percent_units()
     test_dashboard_excel_charts_reference_separate_cohorts_and_ranking()
     test_dashboard_excel_keeps_monetary_chart_units_and_skips_empty_series()

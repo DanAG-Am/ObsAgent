@@ -1,22 +1,32 @@
-"""Local, unverified Excel drafts from existing chat or dashboard results."""
+"""Build local Excel workbooks from chat or dashboard results."""
 
 from __future__ import annotations
 
-import json
 from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from openpyxl.chart import BarChart, Reference, ScatterChart, Series
+from openpyxl.chart import BarChart, LineChart, Reference, ScatterChart, Series
 from openpyxl.chart.axis import NumericAxis, TextAxis
 from openpyxl.chart.data_source import NumFmt
+from openpyxl.drawing.image import Image as SpreadsheetImage
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.worksheet import Worksheet
 
+from .brand_assets import banamex_logo_png
 
-WARNING = "BORRADOR NO VERIFICADO. Los datos y las conclusiones no se han verificado automáticamente."
+
 MAX_CELL_CHARS = 32_000
+
+
+def _add_logo(sheet: Worksheet, anchor: str = "D1") -> None:
+    image = SpreadsheetImage(BytesIO(banamex_logo_png()))
+    aspect_ratio = image.height / image.width
+    image.width = 220
+    image.height = image.width * aspect_ratio
+    sheet.add_image(image, anchor)
+    sheet.row_dimensions[1].height = max(sheet.row_dimensions[1].height or 15, 34)
 
 
 def _append(sheet: Worksheet, values: list[Any]) -> None:
@@ -58,18 +68,110 @@ def _finish(workbook: Workbook) -> bytes:
     return data
 
 
-def build_chat_excel(question: str, answer: str, trace: dict[str, Any]) -> bytes:
+def _add_chat_chart(workbook: Workbook, chart_data: dict[str, Any]) -> None:
+    rows = chart_data.get("data")
+    x_key = chart_data.get("x")
+    y_key = chart_data.get("y")
+    color_key = chart_data.get("color")
+    if (
+        not isinstance(rows, list) or not rows
+        or not isinstance(x_key, str) or not isinstance(y_key, str)
+        or any(not isinstance(row, dict) for row in rows)
+    ):
+        raise ValueError("La gráfica no contiene datos compatibles con Excel.")
+
+    sheet = workbook.create_sheet("Gráfica")
+    if isinstance(color_key, str):
+        categories: list[str] = []
+        series_names: list[str] = []
+        values: dict[str, dict[str, float]] = {}
+        for row in rows:
+            category = str(row.get(x_key))
+            series_name = str(row.get(color_key))
+            value = row.get(y_key)
+            if (
+                category == "None" or series_name == "None"
+                or isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                raise ValueError("La gráfica contiene categorías o valores no compatibles.")
+            if category not in categories:
+                categories.append(category)
+            if series_name not in series_names:
+                series_names.append(series_name)
+            series_values = values.setdefault(series_name, {})
+            if category in series_values:
+                raise ValueError(
+                    "La gráfica contiene valores repetidos para la misma categoría y serie."
+                )
+            series_values[category] = float(value)
+
+        _append(sheet, [x_key, *series_names])
+        for category in categories:
+            _append(sheet, [
+                category, *(values.get(name, {}).get(category) for name in series_names)
+            ])
+        chart = LineChart() if chart_data.get("kind") == "line" else BarChart()
+        chart.add_data(
+            Reference(sheet, min_col=2, max_col=len(series_names) + 1,
+                      min_row=1, max_row=len(categories) + 1),
+            titles_from_data=True,
+        )
+        chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=len(categories) + 1))
+        chart.legend = None if len(series_names) == 1 else chart.legend
+    else:
+        _append(sheet, [x_key, y_key])
+        for row in rows:
+            value = row.get(y_key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("La gráfica contiene un valor que no es numérico.")
+            _append(sheet, [row.get(x_key), value])
+        chart = LineChart() if chart_data.get("kind") == "line" else BarChart()
+        chart.add_data(
+            Reference(sheet, min_col=2, min_row=1, max_row=len(rows) + 1),
+            titles_from_data=True,
+        )
+        chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=len(rows) + 1))
+        chart.legend = None
+
+    chart.title = y_key
+    chart.x_axis.title = x_key
+    chart.y_axis.title = y_key
+    chart.width, chart.height = 20, 10
+    if "%" in y_key or "tasa" in y_key.casefold():
+        chart.y_axis.numFmt = NumFmt(formatCode='0.00"%"')
+    _add_logo(sheet)
+    sheet.add_chart(chart, "D4")
+    sheet.auto_filter.ref = sheet.dimensions
+
+
+def build_chat_excel(
+    question: str,
+    answer: str,
+    chart: dict[str, Any] | None = None,
+    rows: list[dict[str, Any]] | None = None,
+) -> bytes:
     workbook = Workbook()
     sheet = workbook.active
     assert sheet is not None
     sheet.title = "Respuesta"
+    _add_logo(sheet)
     _append(sheet, ["Campo", "Contenido"])
-    _add_text(sheet, "Aviso", WARNING)
     _add_text(sheet, "Pregunta", question)
     _add_text(sheet, "Respuesta", answer)
-    evidence = workbook.create_sheet("Trazabilidad")
-    _append(evidence, ["Campo", "Contenido"])
-    _add_text(evidence, "Trazabilidad", json.dumps(trace, ensure_ascii=False, indent=2, default=str))
+    if rows:
+        data_sheet = workbook.create_sheet("Datos")
+        columns = list(dict.fromkeys(key for row in rows for key in row))
+        if not columns:
+            raise ValueError("No hay columnas disponibles para exportar a Excel.")
+        _append(data_sheet, columns)
+        for row in rows:
+            _append(data_sheet, [row.get(column) for column in columns])
+        data_sheet.auto_filter.ref = data_sheet.dimensions
+    if chart is not None:
+        _add_chat_chart(workbook, chart)
+        workbook.active = workbook.sheetnames.index("Gráfica")
+    elif rows:
+        workbook.active = workbook.sheetnames.index("Datos")
     return _finish(workbook)
 
 
@@ -89,8 +191,8 @@ def build_dashboard_excel(
     summary = workbook.active
     assert summary is not None
     summary.title = "Resumen"
+    _add_logo(summary)
     _append(summary, ["Campo", "Valor"])
-    _add_text(summary, "Aviso", WARNING)
     _append(summary, ["Cosecha", vintage if vintage is not None else "Todas"])
     _append(summary, ["Mes en libros", mob if mob is not None else "Todos"])
     _append(summary, [metric_label, metric_value])
@@ -125,8 +227,8 @@ def build_dashboard_excel(
         sheet.auto_filter.ref = sheet.dimensions
 
     charts = workbook.create_sheet("Gráficas")
+    _add_logo(charts)
     _append(charts, ["Gráficas del panel", "Alcance"])
-    _add_text(charts, "Aviso", WARNING)
     _add_text(charts, "Evolución", "Todos los meses de las cosechas seleccionadas; no aplica el filtro de mes.")
     _add_text(charts, "Clasificación", "Hasta 10 cosechas; no aplican los filtros de cosecha ni mes.")
     _add_text(charts, "Cuentas", "Observaciones por mes; no son necesariamente cuentas únicas.")

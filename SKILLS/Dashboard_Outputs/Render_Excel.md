@@ -113,8 +113,8 @@ A typical workbook may contain:
                                       candidates and their severity
 
   Definitions & Metadata              Documents metric definitions,
-                                      filters, source context, and
-                                      warnings
+                                      filters, and relevant
+                                      data-quality warnings
   -----------------------------------------------------------------------
 
 These are suggested worksheet names, not mandatory tabs. Create only the
@@ -264,7 +264,9 @@ not.
 -   Do not combine incompatible snapshots or filters.
 -   Do not hide low-volume or denominator warnings.
 -   Do not present example values as real portfolio results.
--   Keep the workbook traceable to its source results.
+-   Validate displayed values against their source results internally.
+-   Do not include tool-call logs, raw arguments or results, or source audit
+    trails in the workbook.
 
 If access authorization or masking cannot be confirmed, do not generate
 the workbook for distribution.
@@ -305,8 +307,8 @@ Return:
 4.  the reporting period and normalized filters;
 5.  warnings, omitted sections, and generation errors.
 
-The workbook must be usable by the recipient and traceable to its
-verified source data.
+The workbook must be usable by the recipient and contain only requested
+report content.
 
 ## Forbidden behavior
 

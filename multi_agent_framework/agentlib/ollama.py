@@ -6,6 +6,12 @@ import os
 import requests
 
 TIMEOUT = 180  # un 9B compartido por el salon entero puede tardar
+_AGENT_MODEL_VARIABLES = {
+    "orchestrator": "OLLAMA_MODEL_ORCHESTRATOR",
+    "researcher": "OLLAMA_MODEL_RESEARCHER",
+    "builder": "OLLAMA_MODEL_BUILDER",
+    "fraud": "OLLAMA_MODEL_FRAUD",
+}
 
 
 def ruta_env():
@@ -136,6 +142,15 @@ def _modelo(valores):
     return valores.get("OLLAMA_MODEL", "qwen3.5:9b")
 
 
+def modelo_agente(agente: str) -> str:
+    """Modelo dedicado por agente, con compatibilidad con el modelo global."""
+    variable = _AGENT_MODEL_VARIABLES.get(agente)
+    if variable is None:
+        raise ValueError(f"Agente sin configuración de modelo: {agente}")
+    cfg = _config()
+    return cfg.get(variable) or cfg["OLLAMA_MODEL"]
+
+
 def origen_url(cfg=None):
     """
     Cuál de las direcciones del `.env` se usa, y **quién lo decidió**.
@@ -252,7 +267,7 @@ def modelo_configurado():
 
 
 def chat(mensajes, herramientas=None, temperatura=0.0, pensar=False, modelo=None,
-         top_k=None, top_p=None, num_ctx=None):
+         top_k=None, top_p=None, num_ctx=None, formato=None):
     """
     Una llamada a /api/chat de Ollama. Devuelve el `message` de la respuesta.
 
@@ -298,6 +313,8 @@ def chat(mensajes, herramientas=None, temperatura=0.0, pensar=False, modelo=None
     # Un Ollama con 4096 por omision y otro con 262144 no demuestran lo mismo.
     if num_ctx is not None:
         cuerpo["options"]["num_ctx"] = num_ctx
+    if formato is not None:
+        cuerpo["format"] = formato
     if herramientas:
         cuerpo["tools"] = herramientas
 

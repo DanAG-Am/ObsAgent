@@ -272,9 +272,15 @@ def cohort_curve(
     filters: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Return KPI rows ordered by vintage and MOB for cohort charts."""
+    return _cohort_curve_from_rows(_rows(aggregates, filters))
+
+
+def _cohort_curve_from_rows(
+    rows: list[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     # Keep MOB visible by querying the aggregate records at the requested grain.
     grouped: dict[tuple[Any, Any], list[Mapping[str, Any]]] = defaultdict(list)
-    for row in _rows(aggregates, filters):
+    for row in rows:
         grouped[(row["vintage"], row["mob"])].append(row)
     return [
         {"vintage": vintage, "mob": mob, **_summarize(group)}
@@ -284,14 +290,29 @@ def cohort_curve(
 
 def dashboard_dimension_values(aggregates: chromadb.Collection) -> dict[str, list[str]]:
     """Return available segment values from the same aggregates as the dashboard."""
+    return _dashboard_dimension_values_from_rows(_rows(aggregates))
+
+
+def _dashboard_dimension_values_from_rows(
+    rows: list[Mapping[str, Any]],
+) -> dict[str, list[str]]:
     names = ("product", "channel", "strategy")
     values: dict[str, set[str]] = {name: set() for name in names}
-    for row in _rows(aggregates):
+    for row in rows:
         for name in names:
             value = row.get(name)
             if isinstance(value, str) and value:
                 values[name].add(value)
     return {name: sorted(options) for name, options in values.items()}
+
+
+def dashboard_snapshot(aggregates: chromadb.Collection) -> dict[str, Any]:
+    """Load the dashboard's initial cohort and segment data with one collection read."""
+    rows = _rows(aggregates)
+    return {
+        "cohorts": _cohort_curve_from_rows(rows),
+        "dimensions": _dashboard_dimension_values_from_rows(rows),
+    }
 
 
 def combine_cohort_summaries(rows: list[dict[str, Any]]) -> dict[str, Any]:
