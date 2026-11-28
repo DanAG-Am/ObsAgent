@@ -12,6 +12,7 @@ from ChromaDB.precomputed_queries import (
     DEFAULT_METRICS,
     cohort_curve,
     dashboard_dimension_values,
+    dashboard_snapshot,
     kpis_by_dimension,
     portfolio_alerts,
     portfolio_kpis,
@@ -52,6 +53,9 @@ class QueryService:
 
     async def query(self, request: str) -> dict[str, Any]:
         return await self._system.execute(request)
+
+    async def create_presentation(self, question: str, answer: str) -> dict[str, Any]:
+        return await self._system.create_presentation(question, answer)
 
     async def detect_fraud(
         self, transactions: list[dict[str, Any]]
@@ -112,6 +116,9 @@ class QueryService:
 
     async def get_dashboard_dimensions(self) -> dict[str, list[str]]:
         return await asyncio.to_thread(dashboard_dimension_values, self._system.aggregates)
+
+    async def get_dashboard_snapshot(self) -> dict[str, Any]:
+        return await asyncio.to_thread(dashboard_snapshot, self._system.aggregates)
 
     async def get_portfolio_alerts(
         self, group_by: str, metric: str, filters: dict[str, Any], minimum_accounts: int,

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+import math
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .file_context import UploadedFileContext
 
 
 DIMENSION_LABELS = {
@@ -184,3 +188,53 @@ def build_response_chart(
                 }
 
     return None
+
+
+def build_uploaded_file_chart(
+    files: list[UploadedFileContext],
+    chart_spec: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if chart_spec is None:
+        return None
+    if not files:
+        return None
+    x_key = chart_spec["x"]
+    y_key = chart_spec["y"]
+    series_key = chart_spec.get("series")
+    for uploaded in files:
+        required = {x_key, y_key}
+        if series_key:
+            required.add(series_key)
+        if not required.issubset(uploaded.columns):
+            continue
+
+        data: list[dict[str, Any]] = []
+        for row in uploaded.rows:
+            x_value = row.get(x_key)
+            y_value = row.get(y_key)
+            if isinstance(y_value, bool):
+                continue
+            try:
+                numeric_value = float(y_value)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(numeric_value) or x_value is None:
+                continue
+            item: dict[str, Any] = {x_key: str(x_value), y_key: numeric_value}
+            if series_key and row.get(series_key) is not None:
+                item[series_key] = str(row[series_key])
+            data.append(item)
+
+        if data:
+            chart = {
+                "kind": chart_spec["kind"],
+                "data": data,
+                "x": x_key,
+                "y": y_key,
+                "color": series_key,
+                "alt": f"{y_key} por {x_key}",
+            }
+            if series_key:
+                chart["color"] = series_key
+            return chart
+    raise ValueError("No se encontraron datos numéricos para la gráfica solicitada.")

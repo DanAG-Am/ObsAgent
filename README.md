@@ -1,18 +1,23 @@
 # ObsAgent
 
 ObsAgent is a local portfolio analytics app with a Streamlit frontend, a
-ChromaDB data store, and an Ollama-backed analytical agent. The app combines
+ChromaDB data store, and an Ollama-backed multi-agent system. The app combines
 natural-language analysis with deterministic KPI calculations over precomputed
 aggregates.
 
 ## What the app does
 
-- **Ask ObsAgent:** submit questions in Spanish. The Researcher selects
-  validated analysis tools, and the Builder drafts a response. The app displays a chart
-  when the result contains a useful grouped series or comparison. Charts are
-  displayed in the chat independently of PDF and Excel. Each answer can be
-  downloaded as a local PDF or Excel test draft with its question and tool trace.
-  The draft is explicitly unverified.
+- **Ask ObsAgent:** submit questions in Spanish. The Orchestrator routes the
+  request, the Researcher selects validated analysis tools when evidence is
+  needed, and the Builder writes a response. The app displays
+  a chart when results contain a useful grouped series or comparison. When
+  explicitly requested, the agent chooses and creates a PDF report, PPTX
+  presentation, XLSX workbook, or CSV data file; no export controls appear
+  before the agent requests an artifact. XLSX can include source rows and
+  supported charts. Users can attach up to three CSV, XLSX, PDF, or TXT files
+  (10 MB each); extracted text is sent to Ollama only after per-file consent.
+  Combined attachment context is limited to 6,000 characters; PDFs are limited
+  to 20 text-extractable pages, and image-only PDFs are not OCR-processed.
 - **Portfolio dashboard:** view a selected KPI and rank cosechas using the
   local aggregate collection. These dashboard queries use deterministic Python
   calculations; they do not call Ollama. Filters show the available cosechas
@@ -53,22 +58,11 @@ aggregates.
   rows and internal MOB gaps. It does not check business-key duplicates,
   expected coverage, category catalogs, population thresholds, or whether the
   CSV matches the database aggregates. CSV validation is manual and can be slow.
-- **Capabilities and evidence:** inspect registered tools and the actual tool
-  arguments, results, and errors for each chat response. The model may consult
-  the repository's skill guides using `consultar_skill`; the trace shows whether
-  it actually did. Guide consultation does not execute the documented skills.
-  A numeric lookup lists possible source fields for answer numbers and warns
-  when it finds no match. It is not semantic verification: matching numbers may
-  refer to different metrics, units or filters, and ambiguous formats may not
-  match. Check each trace and scope manually; downloads remain unverified.
-  The selected guide content is sent to the configured Ollama endpoint, which
-  may not be local.
-- **Synthetic agent evaluation:** an explicit button in **Evaluación sintética** runs
-  two cases against a temporary invented collection and synthetic dictionary
-  using the configured Ollama endpoint. It checks the selected tool, filters,
-  deterministic evidence and the presence of expected numbers in the answer.
-  Number presence is not semantic verification or a reliability guarantee.
-  The trace displays researcher, builder and individual tool timings.
+- **Capabilities and evidence:** the model may consult the repository's skill
+  guides using `consultar_skill`; reading a guide does not execute its
+  procedure. KPI calculations and supported filters are handled by validated
+  Python functions. Selected guide content is sent to the configured Ollama
+  endpoint, which may not be local.
 - **Variable dictionary:** the agent receives short definitions for key
   portfolio fields and can request a full definition with
   `consultar_diccionario`. The definitions describe the source; they do not
@@ -78,7 +72,7 @@ aggregates.
   by the Researcher. KPI calculations and supported filters are handled by
   `ChromaDB/precomputed_queries.py`, not invented by the model. Scalar vintage
   and MOB filters also accept digit-only strings, converted to integers for the
-  query; the trace retains the arguments originally supplied by the model.
+  query.
 
 ## Quick setup
 
@@ -102,6 +96,18 @@ channel. If it is missing or invalid, chat remains available but displays a
 warning and the dictionary tool reports the error.
 
 Questions are passed directly to the agents without a translation stage.
+Conversations and uploaded-file context live only in the active Streamlit
+session. The app does not persist chats or uploads to its database or to
+application-managed files. The user can clear the conversation, which also
+clears its attachments, pending clarifications, and generated artifacts; state
+is otherwise lost when the session ends or the server restarts. Follow-up turns
+retain their user/assistant roles and are bounded by context limits. When the
+source or panel filters change, the new context is isolated; older context is
+not sent and the interface indicates when context has been omitted. The
+request is capped at 12,000 characters, including up to 3,000 characters of
+history. Before
+authorizing an attachment, verify the configured Ollama endpoint because it
+may be remote.
 
 ## Tests
 
@@ -109,12 +115,15 @@ From the project root, run the tests using the existing environment:
 
 ```bash
 ChromaDB/.venv/bin/python -m tests.test_agent_manager &&
+ChromaDB/.venv/bin/python -m tests.test_conversation_context &&
 ChromaDB/.venv/bin/python -m tests.test_csv_validation &&
-ChromaDB/.venv/bin/python -m tests.test_draft_report &&
+ChromaDB/.venv/bin/python -m tests.test_csv_report &&
+ChromaDB/.venv/bin/python -m tests.test_file_context &&
+ChromaDB/.venv/bin/python -m tests.test_pdf_report &&
 ChromaDB/.venv/bin/python -m tests.test_excel_report &&
+ChromaDB/.venv/bin/python -m tests.test_powerpoint_report &&
 ChromaDB/.venv/bin/python -m tests.test_local_validation &&
 ChromaDB/.venv/bin/python -m tests.test_precomputed_queries &&
-ChromaDB/.venv/bin/python -m tests.test_numeric_evidence &&
 ChromaDB/.venv/bin/python -m tests.test_response_charts &&
 ChromaDB/.venv/bin/python -m tests.test_streamlit_app
 ```
@@ -134,15 +143,19 @@ font downloads.
 
 | Agent | Responsibility | Main code |
 |---|---|---|
+| Orchestrator | Uses its own Ollama model to route requests and skip research when evidence is unnecessary. | `OrchestratorAgent` in `multi_agent_framework/agent_manager.py` |
 | Researcher | Selects analytical tools, gathers evidence, and summarizes results in Spanish without inventing numbers. | `ResearcherAgent` in `multi_agent_framework/agent_manager.py` |
-| Builder | Drafts the final Spanish response from the question and research evidence. | `BuilderAgent` in `multi_agent_framework/agent_manager.py` |
-| Orchestrator | Coordinates the two stages without a separate model call. | `MultiAgentSystem` in `multi_agent_framework/agent_manager.py` |
+| Fraud | Keeps C4.5 as the classifier and uses its assigned Ollama model to explain predictions. | `FraudDetectionAgent` in `multi_agent_framework/agent_manager.py` |
+| Builder | Writes the final Spanish response from the question and research evidence. | `BuilderAgent` in `multi_agent_framework/agent_manager.py` |
 
-The app sends the question to the Researcher and then to the Builder. The
-Builder adds a model call and may increase response time. The trace shows whether tools were actually used
-and reports any tool errors; check it before relying on the answer. The Streamlit chat keeps the full
-conversation in the current session but sends only the previous exchange with
-the next request.
+The app sends each request to the Orchestrator, then to the Researcher when
+evidence is needed, and finally to the Builder. Fraud analysis uses both C4.5
+and its explanation model. The extra routing call can add latency to research
+requests; model-specific settings are documented in `set_up.md`. The Streamlit
+chat keeps role-associated turns in the current session and sends recent context
+with each request, subject to the model context budget. It does not merge
+history from a different ChromaDB path, panel state, or authorized attachment
+set.
 
 ## Changing agent behavior or follow-up questions
 
@@ -153,9 +166,11 @@ comparison is unclear, and not to call a tool until the user answers. If using
 the Builder, update its prompt to preserve that clarification as a
 question rather than presenting it as a final analysis.
 
-The Streamlit chat carries the previous user/assistant exchange into the next
-request, so the user can answer a follow-up without resending the full history.
-This history is session state; it is not persisted as a database conversation.
+The Streamlit chat carries recent user/assistant turns into the next request,
+so the user can answer a follow-up without resending the full history. It
+explicitly reports when older context is omitted because of a source change or
+the context limit. History and attachment content are session-only and are not
+persisted as a database conversation.
 
 ## Adding or changing analytical capabilities
 

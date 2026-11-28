@@ -67,13 +67,17 @@ If using Python 3.xx instead of the recommended 3.12, replace `-3.12` with
 
 Make sure the Ollama service is running. On macOS, opening Ollama starts its
 service; on other setups, use the launch method for your Ollama installation.
-The model must be present on the same Ollama host configured below and should
-support tool calling.
+Every configured model must be present on the same Ollama host. The Researcher
+model should support tool calling; the four models should follow JSON output
+instructions.
 
-For the default model, download it through Ollama:
+Download the models assigned below through Ollama:
 
 ```bash
+ollama pull qwen3.5:0.8b
+ollama pull qwen3.5:4b
 ollama pull qwen3.5:9b
+ollama pull qwen3.5:2b
 ```
 
 Create a `.env` file in the ObsAgent project root with:
@@ -81,11 +85,21 @@ Create a `.env` file in the ObsAgent project root with:
 ```dotenv
 CHAT_MODEL=ollama:qwen3.5:9b
 OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL_ORCHESTRATOR=qwen3.5:0.8b
+OLLAMA_MODEL_RESEARCHER=qwen3.5:4b
+OLLAMA_MODEL_BUILDER=qwen3.5:9b
+OLLAMA_MODEL_FRAUD=qwen3.5:2b
 ```
 
 `CHAT_MODEL` uses the `ollama:model-name` format. Set it to the Ollama model
-you have available. The project `.gitignore` excludes `.env`; do not commit
-credentials or private service configuration.
+you have available. The four `OLLAMA_MODEL_*` settings assign models to
+individual agents; if one is omitted, that agent uses the `CHAT_MODEL` model.
+The orchestrator skips portfolio research only when it determines that no
+portfolio or file evidence is needed. Fraud predictions remain C4.5 outputs;
+the assigned fraud model only explains them. Model switching and hardware
+limits can affect latency, so measure the full request flow on the Ollama host.
+The project `.gitignore` excludes `.env`; do not commit credentials or private
+service configuration.
 
 ### Ollama on another machine
 
@@ -173,13 +187,19 @@ ChromaDB/.venv/bin/streamlit run streamlit_app.py
 Open the local URL printed by Streamlit in your browser. The workspace includes
 an overview and the following views:
 
-- **Ask ObsAgent:** sends the request through the Researcher and Builder. The
-  Researcher calls validated tools; the Builder drafts the answer. Grouped results can
-  also appear as a chart. Each answer has local PDF and Excel draft downloads.
-  Ollama must be running for this tab.
+- **Ask ObsAgent:** sends the request through the Orchestrator, Researcher when
+  evidence is needed, and Builder. The Researcher calls validated tools; the
+  Builder writes the answer. Grouped
+  results can also appear as a chart. When explicitly requested, the agent
+  chooses and creates a local PDF, PPTX, XLSX, or CSV file; download controls
+  appear only for generated files. Ollama must be running for this tab.
+  Attach up to three CSV, XLSX, PDF, or TXT files (10 MB each). Their text is
+  extracted in memory and sent to the configured Ollama endpoint only after
+  the user authorizes each file. Combined attachment context is limited to
+  6,000 characters; PDFs must have extractable text (no OCR).
 - **Portfolio dashboard:** calculates KPIs and vintage rankings directly from
   the aggregates. These calculations are deterministic, do not call Ollama,
-  and only run while the dashboard tab is selected. An Excel draft contains the
+  and only run while the dashboard tab is selected. An Excel report contains the
   selected summary, evolution, displayed ranking, and their editable charts,
   with their filter scopes. The interactive comparison is not exported.
   Product, channel and strategy filters apply across panel results; select at
@@ -199,20 +219,63 @@ an overview and the following views:
   `consultar_skill`. Reading a guide does not execute the documented procedure;
   the model may also choose not to call it. Guide content is sent to the
   configured Ollama endpoint, which may be remote.
-- **Evaluación sintética:** the button explicitly runs two cases against the configured model using invented
-  data and a synthetic dictionary, never the portfolio collection. It checks
-  evidence and the presence of expected numbers, not answer semantics.
-
-Expand the trace under an answer to see the tools, arguments, results, or errors
-returned and, for panel questions, the view context used. Dictionary context is sent
-to the configured Ollama endpoint; verify that endpoint before using it.
+Tool results are used internally to prepare answers and charts. Dictionary
+context is sent to the configured Ollama endpoint; verify that endpoint before
+using it.
 
 The local CSV validation tool checks structure and three source-dictionary
 reconciliations using an internal absolute tolerance of 0.01 for amounts, not a
 regulatory threshold. It checks identical full rows and internal MOB gaps in
 observed ranges, not business-key duplicates, expected coverage or minimum
-population, and cannot establish that the CSV matches the database. Exports
-remain unverified drafts. No email or external report distribution is configured.
+population, and cannot establish that the CSV matches the database. Reports
+are downloaded locally; no email or external report distribution is configured.
+Chats, attachments, pending clarifications, and generated artifacts are kept
+only in the active Streamlit session. They are not written to the application
+database or application-managed files. Use **Borrar conversación** to clear
+them; otherwise they expire when the session ends or the server restarts.
+Recent role-associated turns are sent as follow-up context within the model
+limit (3,000 characters of history within a 12,000-character request).
+Changing the data source, panel filters, or authorized attachments isolates
+the new context; the app indicates when older context is omitted.
+Because the configured Ollama endpoint may be remote, review it before
+authorizing any attachment.
+
+### Data protection and deployment security
+
+The repository keeps conversation history, uploaded-file context, pending
+clarifications, and generated artifacts in the active Streamlit session rather
+than its database or application-managed files. The app does not provide
+login, user roles, or per-user authorization. Session state is not a substitute
+for authenticating users, and clearing a conversation is not a guarantee of
+secure memory erasure or deletion from a model service. The Ollama operator's
+logging and retention practices are outside this repository's control.
+
+Treat the portfolio store as sensitive data. ChromaDB persists it at the
+configured filesystem path, and the app does not add encryption at rest or
+data-level access control. Restrict access to the host and directory, use
+encrypted storage and protected backups, and do not treat Git's ignore rules as
+a backup or security boundary. The data-directory field in the sidebar accepts
+any path readable by the app process, so it is not suitable as a tenant or
+authorization boundary in a shared deployment.
+
+The Ollama client sends prompts and authorized attachment excerpts over plain
+HTTP and does not add endpoint authentication; the default endpoint is
+`http://localhost:11434`. Keep it local or on a trusted, access-restricted
+private network. Do not send portfolio data or attachments to an untrusted
+remote endpoint. This client currently rejects `https://` endpoints, so a
+TLS-terminating proxy is not supported by the app's chat request path.
+
+The `.env` file is excluded from Git, but it is read as a regular file and
+environment variables may also supply configuration. Limit `.env` permissions
+to the application operator, keep service configuration out of source control,
+and verify the selected endpoint before sending sensitive context. For a
+shared deployment, place Streamlit behind an authenticated, TLS-protected
+access layer and restrict network access to both Streamlit and Ollama. Raw
+exception messages are currently displayed in the app; avoid exposing the
+service to untrusted users until errors are sanitized.
+
+For store backup and recovery steps, including consistency checks and rebuild
+guidance, see [ChromaDB/README.md](./ChromaDB/README.md#back-up-and-restore).
 
 By default, the app reads `ChromaDB/chroma_data`. To select a different
 ChromaDB directory, set `OBSAGENT_CHROMA_PATH` before starting Streamlit or
@@ -226,11 +289,14 @@ The roles and default prompts are in
 
 | Stage | Agent | What it does |
 |---|---|---|
-| 1 | Orchestrator | Coordinates the stages in Python without an extra model call. |
-| 2 | Researcher | Uses an Ollama tool-calling loop to gather evidence. |
-| 3 | Builder | Uses the question and evidence to draft the Spanish response. |
+| 1 | Orchestrator | Uses its assigned Ollama model to route the request and skip unnecessary research. |
+| 2 | Researcher | Uses its assigned Ollama model in a tool-calling loop to gather evidence. |
+| 3 | Fraud | Preserves C4.5 classifications and uses its assigned Ollama model to explain them when invoked. |
+| 4 | Builder | Uses its assigned Ollama model to write the Spanish response from the question and evidence. |
 
-The Builder adds a model call and can increase latency. There is no translation stage.
+The Orchestrator adds a model call and can increase latency on research
+requests; it can save time by skipping research when no evidence is needed.
+There is no translation stage.
 Python integrations must no longer pass `translate` to `query` or `execute`;
 `TranslatorAgent` is no longer exported.
 
@@ -266,9 +332,11 @@ Specify:
 Adjust the Builder's instructions in
 `BuilderAgent.execute` so it passes a clarification question through clearly
 instead of turning it into an analysis.
-The app sends the previous user/assistant exchange with the next request.
-In the panel, it does so only while the view and data source remain unchanged.
-Chat history is held in Streamlit session state, not persisted between sessions.
+The app sends recent user/assistant turns with the next request, preserving
+their roles and association. In the panel, it includes history only while the
+view, filters, and data source remain unchanged. Context is bounded; older
+history is omitted with a visible notice. Chat history is held in Streamlit
+session state and is not persisted between sessions.
 
 If the follow-up needs a new data operation rather than missing user input,
 implement that operation as a validated Python function first, then expose it

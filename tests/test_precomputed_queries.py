@@ -4,7 +4,8 @@ from unittest.mock import Mock, call, patch
 
 from ChromaDB.precomputed_queries import (
     _rows, _summarize, _where, anomaly_candidates, cohort_curve,
-    combine_cohort_summaries, dashboard_dimension_values, iqr_fences, portfolio_alerts,
+    combine_cohort_summaries, dashboard_dimension_values, dashboard_snapshot,
+    iqr_fences, portfolio_alerts,
 )
 from multi_agent_framework.fraud_demo import analyze_synthetic_fraud
 
@@ -96,6 +97,26 @@ def test_segment_filters_use_aggregate_metadata_and_preserve_scope():
     assert len(rows) == 1
     assert rows[0]["measures"]["accounts"] == 5
     assert rows[0]["metrics"]["delinquency_rate_amount"] == 0.1
+
+
+def test_dashboard_snapshot_builds_initial_view_from_one_collection_read():
+    rows = [{
+        "vintage": 202401, "mob": 6, "product": "A", "channel": "Web",
+        "strategy": "S", "accounts": 10, "enrolled_amount": 100,
+        "over30_amount": 5,
+    }]
+    aggregates = Mock()
+    with patch(
+        "ChromaDB.precomputed_queries._rows", return_value=rows
+    ) as load:
+        snapshot = dashboard_snapshot(aggregates)
+
+    load.assert_called_once_with(aggregates)
+    assert snapshot["dimensions"] == {
+        "product": ["A"], "channel": ["Web"], "strategy": ["S"],
+    }
+    assert len(snapshot["cohorts"]) == 1
+    assert snapshot["cohorts"][0]["metrics"]["delinquency_rate_amount"] == 0.05
 
 
 def test_synthetic_fraud_rates_and_shared_iqr():

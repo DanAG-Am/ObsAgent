@@ -1,6 +1,6 @@
 import asyncio
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
@@ -14,6 +14,7 @@ from multi_agent_framework.fraud_detection import (
     load_fraud_classifier,
 )
 from multi_agent_framework.query_service import QueryService
+from multi_agent_framework.agentlib.ollama import modelo_agente
 
 
 def test_fraud_detection_trains_c45_and_classifies_transactions():
@@ -69,8 +70,16 @@ def test_fraud_agent_executes_structured_json_request():
     result = {"tipo": "deteccion_fraude_c45"}
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(agent, "detect_transactions", Mock(return_value=result))
-        actual = asyncio.run(agent.execute('{"transactions": [{"Time": 1}]}'))
-    assert actual == result
+        with patch(
+            "multi_agent_framework.agent_manager.chat",
+            return_value={"content": '{"interpretation":"Son señales del clasificador."}'},
+        ) as model:
+            actual = asyncio.run(agent.execute('{"transactions": [{"Time": 1}]}'))
+    assert actual == {
+        **result,
+        "interpretation": "Son señales del clasificador.",
+    }
+    assert model.call_args.kwargs["modelo"] == modelo_agente("fraud")
 
 
 def test_query_service_uses_registered_fraud_agent():

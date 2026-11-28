@@ -1,4 +1,8 @@
-from multi_agent_framework.response_charts import build_response_chart
+from multi_agent_framework.file_context import UploadedFileContext
+from multi_agent_framework.response_charts import (
+    build_response_chart,
+    build_uploaded_file_chart,
+)
 
 
 METRIC_LABELS = {
@@ -118,9 +122,37 @@ def test_vintage_comparison_builds_a_two_bar_chart():
     ]
 
 
+def test_uploaded_file_chart_uses_only_numeric_rows_and_the_requested_columns():
+    uploaded = UploadedFileContext(
+        "data.csv",
+        "digest",
+        "",
+        ["month", "revenue", "segment"],
+        [
+            {"month": "Jan", "revenue": "10", "segment": "A"},
+            {"month": "Feb", "revenue": "invalid", "segment": "A"},
+            {"month": "Mar", "revenue": "20", "segment": "B"},
+        ],
+        False,
+    )
+
+    chart = build_uploaded_file_chart(
+        [uploaded],
+        {"kind": "line", "x": "month", "y": "revenue", "series": "segment"},
+    )
+
+    assert chart is not None
+    assert chart["kind"] == "line"
+    assert chart["data"] == [
+        {"month": "Jan", "revenue": 10.0, "segment": "A"},
+        {"month": "Mar", "revenue": 20.0, "segment": "B"},
+    ]
+
+
 if __name__ == "__main__":
     test_cohort_curve_selects_requested_metric_and_scales_percentages()
     test_segment_ranking_uses_group_label_and_skips_missing_metrics()
     test_portfolio_kpis_without_a_dimension_do_not_create_a_chart()
     test_vintage_comparison_builds_a_two_bar_chart()
+    test_uploaded_file_chart_uses_only_numeric_rows_and_the_requested_columns()
     print("All response chart tests passed.")

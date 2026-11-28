@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
+import re
+from io import BytesIO
 from typing import Any
 
 import altair as alt
@@ -14,24 +15,38 @@ import streamlit as st
 
 from ChromaDB.precomputed_queries import combine_cohort_summaries
 from multi_agent_framework.agent_manager import DEFAULT_CHROMA_PATH
-from multi_agent_framework.draft_report import build_draft_pdf
+from multi_agent_framework.artifact_intent import requested_artifact_type
+from multi_agent_framework.brand_assets import banamex_logo_png
+from multi_agent_framework.conversation_context import (
+    build_agent_request,
+    conversation_source_id,
+)
+from multi_agent_framework.csv_report import build_csv_report, rows_for_export
+from multi_agent_framework.pdf_report import build_pdf_report
 from multi_agent_framework.excel_report import build_chat_excel, build_dashboard_excel
-from multi_agent_framework.evaluation import run_synthetic_evaluation
+from multi_agent_framework.file_context import (
+    MAX_UPLOAD_FILES,
+    UploadedFileContext,
+    extract_uploaded_file,
+)
 from multi_agent_framework.fraud_detection import (
     MAX_FRAUD_TRANSACTIONS,
     TRAINING_DATA_PATH,
     fraud_feature_names,
 )
 from multi_agent_framework.local_validation import validate_local_csv
-from multi_agent_framework.numeric_evidence import numeric_evidence
+from multi_agent_framework.powerpoint_report import build_presentation
 from multi_agent_framework.display_labels import (
     SKILL_LABELS,
     TOOL_LABELS,
     display_answer,
-    display_trace_value,
+    display_value,
 )
 from multi_agent_framework.query_service import KPIType, QueryService
-from multi_agent_framework.response_charts import build_response_chart
+from multi_agent_framework.response_charts import (
+    build_response_chart,
+    build_uploaded_file_chart,
+)
 from multi_agent_framework.skill_guides import available_skill_guides
 
 
@@ -59,6 +74,11 @@ def get_service(chroma_path: str) -> QueryService:
 
 
 @st.cache_data(ttl="5m", max_entries=4, show_spinner="Cargando datos de cartera...")
+def load_dashboard_snapshot(chroma_path: str) -> dict[str, Any]:
+    return asyncio.run(get_service(chroma_path).get_dashboard_snapshot())
+
+
+@st.cache_data(ttl="5m", max_entries=4, show_spinner="Cargando datos de cartera...")
 def load_dashboard_cohorts(
     chroma_path: str, segment_filters: tuple[tuple[str, str], ...] = (),
 ) -> list[dict[str, Any]]:
@@ -66,21 +86,6 @@ def load_dashboard_cohorts(
     if not segment_filters:
         return asyncio.run(service.get_dashboard_cohorts())
     return asyncio.run(service.get_dashboard_cohorts(dict(segment_filters)))
-
-
-@st.cache_data(ttl="5m", max_entries=4, show_spinner="Cargando opciones de segmentos...")
-def load_dashboard_dimensions(chroma_path: str) -> dict[str, list[str]]:
-    return asyncio.run(get_service(chroma_path).get_dashboard_dimensions())
-
-
-@st.cache_data(ttl="5m", max_entries=16, show_spinner="Calculando alertas...")
-def load_portfolio_alerts(
-    chroma_path: str, group_by: str, metric: str,
-    filters: tuple[tuple[str, Any], ...], minimum_accounts: int,
-) -> dict[str, Any]:
-    return asyncio.run(get_service(chroma_path).get_portfolio_alerts(
-        group_by, metric, dict(filters), minimum_accounts
-    ))
 
 
 def display_metric(value: float | int | None, metric: str) -> str:
@@ -110,101 +115,266 @@ def render_response_chart(chart: dict[str, Any]) -> None:
         )
 
 
-def render_trace(trace: dict[str, Any], answer: str) -> None:
-    calls = trace["tool_results"]
-    claims = numeric_evidence(answer, trace)
-    if claims:
-        missing = sum(not claim["fuentes_posibles"] for claim in claims)
-        if missing:
+def render_research_notices(findings: dict[str, Any]) -> None:
+    if warning := findings.get("dictionary_warning"):
+        st.warning(warning)
+    calls = findings.get("tool_results", [])
+    if any(
+        isinstance(call.get("result"), dict) and "error" in call["result"]
+        for call in calls if isinstance(call, dict)
+    ):
+        st.warning("No se pudieron obtener todos los resultados; la respuesta podría estar incompleta.")
+    elif calls and all(
+        call.get("tool") in {"consultar_skill", "consultar_diccionario"}
+        for call in calls if isinstance(call, dict)
+    ):
+        st.info("La consulta usó guías o definiciones; no se obtuvieron datos de cartera.")
+
+
+ARTIFACT_DOWNLOADS = {
+    "pdf": ("Descargar reporte PDF", "obsagent-reporte.pdf", "application/pdf"),
+    "pptx": (
+        "Descargar presentación PPTX",
+        "obsagent-presentacion.pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    "xlsx": (
+        "Descargar archivo Excel",
+        "obsagent-datos.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    "csv": ("Descargar archivo CSV", "obsagent-datos.csv", "text/csv"),
+}
+
+SUGGESTED_QUESTIONS = {
+    "portfolio": (
+        "Resume los principales indicadores de cartera.",
+        "Compara la morosidad por monto de las cosechas 202401 y 202402 en MOB 6.",
+        "¿Qué productos tienen la mayor tasa de morosidad por monto?",
+        "¿Qué cosechas tienen la tasa de castigo neto más alta?",
+        "Prepara un reporte PDF con los indicadores principales de cartera.",
+    ),
+    "dashboard": (
+        "Resume el indicador y los filtros seleccionados en esta vista.",
+        "Explica la evolución disponible para el indicador seleccionado.",
+        "¿Qué cosecha tiene el valor más alto en esta vista?",
+        "Resume la clasificación por cosecha y explica su alcance.",
+        "¿Cuántas cuentas y qué valor muestra la selección actual?",
+    ),
+    "fraud": (
+        "Resume las clasificaciones y señales del análisis.",
+        "¿Qué transacciones se clasificaron como sospechosas o fraudulentas?",
+        "¿Qué factores explican las clasificaciones?",
+        "¿Qué transacciones conviene revisar primero según el resultado?",
+        "Explica las limitaciones del detector en este análisis.",
+    ),
+}
+
+
+def _clear_conversation(state_key: str, prefix: str) -> None:
+    st.session_state[state_key] = []
+    st.session_state[f"{state_key}_pending_requests"] = {}
+    version_key = f"{prefix}upload_version"
+    version = st.session_state.get(version_key, 0)
+    st.session_state[version_key] = version + 1
+    consent_prefix = f"{prefix}file_consent_"
+    for key in list(st.session_state):
+        if key.startswith(consent_prefix):
+            st.session_state.pop(key, None)
+
+
+def _render_file_uploads(prefix: str) -> list[UploadedFileContext]:
+    version_key = f"{prefix}upload_version"
+    version = st.session_state.setdefault(version_key, 0)
+    uploaded_files = st.file_uploader(
+        "Adjunta archivos para analizar y contextualizar",
+        type=["csv", "xlsx", "pdf", "txt"],
+        accept_multiple_files=True,
+        max_upload_size=10,
+        key=f"{prefix}chat_files_{version}",
+        help="Se admiten hasta 3 archivos de 10 MB cada uno.",
+    )
+    if not uploaded_files:
+        return []
+    if len(uploaded_files) > MAX_UPLOAD_FILES:
+        st.error(f"Adjunta como máximo {MAX_UPLOAD_FILES} archivos por consulta.")
+        return []
+
+    st.caption(
+        "Los archivos se procesan en memoria y no se guardan en la base de datos. "
+        "Al autorizar cada uno, su texto extraído se envía al endpoint de Ollama "
+        "configurado, que podría ser remoto."
+    )
+    authorized: list[UploadedFileContext] = []
+    for index, uploaded in enumerate(uploaded_files):
+        try:
+            context = extract_uploaded_file(uploaded.name, uploaded.getvalue())
+        except ValueError as error:
+            st.error(f"No se pudo analizar «{uploaded.name}»: {error}")
+            continue
+        if context.truncated:
             st.warning(
-                f"{missing} cifra(s) sin coincidencia identificada en los resultados o el contexto. "
-                "Revisa las fuentes antes de usar la respuesta."
+                f"El contenido de «{uploaded.name}» se recortó para ajustarse "
+                "al límite de contexto."
             )
-        with st.expander("Posibles fuentes de las cifras"):
-            st.caption(
-                "Coincidencia numérica orientativa, no verificación: revisa indicador, "
-                "unidad, periodo, segmento y filtros. Las cifras ambiguas pueden tener varias fuentes; "
-                "se muestran hasta 10 por cifra. Los formatos ambiguos pueden quedar sin coincidencia."
-            )
-            st.json(claims)
-    if trace.get("dictionary_warning"):
-        st.warning(trace["dictionary_warning"])
-    errors = [
-        call for call in calls
-        if isinstance(call.get("result"), dict) and "error" in call["result"]
-    ]
-    if errors:
-        st.warning(
-            "Una o más llamadas a herramientas devolvieron un error. "
-            "Revisa la trazabilidad antes de usar la respuesta."
+        consent = st.checkbox(
+            f"Autorizo enviar «{uploaded.name}» al modelo configurado",
+            key=f"{prefix}file_consent_{index}_{context.digest}",
         )
-    if calls and all(call.get("tool") in {"consultar_skill", "consultar_diccionario"} for call in calls):
-        st.warning(
-            "Solo se consultaron guías o definiciones; no se obtuvieron datos de cartera "
-            "ni se verificó la respuesta."
-        )
-    with st.expander("Cómo se obtuvo esta respuesta"):
-        if trace.get("builder_used"):
-            st.caption("El investigador analizó la consulta y el redactor preparó la respuesta.")
-        if timings := trace.get("timings_ms"):
-            st.caption(
-                f"Investigador: {timings['researcher'] / 1000:.2f} s · "
-                f"Redactor: {timings['builder'] / 1000:.2f} s · "
-                f"Total: {timings['total'] / 1000:.2f} s. "
-                "El tiempo del investigador incluye las herramientas."
-            )
-        if "dashboard_context" in trace:
-            st.markdown("**Vista del panel al preguntar**")
-            st.json(display_trace_value(trace["dashboard_context"]))
-        if not calls:
-            st.info("El modelo no llamó a ninguna herramienta en esta respuesta.")
-        for index, call in enumerate(calls, start=1):
-            tool = call.get("tool")
-            st.markdown(f"**{index}. {TOOL_LABELS.get(tool, tool or 'Herramienta desconocida')}**")
-            if "duration_ms" in call:
-                st.caption(f"Duración de la herramienta: {call['duration_ms'] / 1000:.2f} s")
-            if "arguments" in call:
-                st.caption("Argumentos solicitados")
-                st.json(display_trace_value(call["arguments"]))
-            if isinstance(call.get("result"), dict) and "error" in call["result"]:
-                st.error(str(call["result"]["error"]))
-            else:
-                st.caption("Resultado devuelto al modelo")
-                st.json(display_trace_value(call["result"]))
-        st.caption("La trazabilidad pertenece a esta sesión y no se guarda en la base.")
+        if consent:
+            authorized.append(context)
+        else:
+            st.caption(f"«{uploaded.name}» no se incluirá sin autorización.")
+    return authorized
 
 
-def render_draft_download(
-    question: str, answer: str, trace: dict[str, Any], index: int, prefix: str = ""
-) -> None:
-    try:
-        pdf = build_draft_pdf(question, answer, display_trace_value(trace))
-    except ValueError as error:
-        st.error(f"No se pudo preparar el PDF de prueba: {error}")
+def _make_artifact(
+    service: QueryService,
+    artifact_type: str,
+    question: str,
+    answer: str,
+    chart: dict[str, Any] | None,
+    chart_spec: dict[str, Any] | None,
+    tool_results: list[dict[str, Any]],
+    files: list[UploadedFileContext],
+) -> dict[str, Any]:
+    if artifact_type == "pdf":
+        data = build_pdf_report(question, answer)
+    elif artifact_type == "pptx":
+        plan = asyncio.run(service.create_presentation(question, answer))
+        data = build_presentation(plan, chart)
+    elif artifact_type == "xlsx":
+        rows = (
+            rows_for_export([], files, chart)
+            if chart_spec is not None and files
+            else rows_for_export(tool_results, files, chart)
+        )
+        if chart_spec is not None and files and chart is None:
+            chart = build_uploaded_file_chart(files, chart_spec)
+        data = build_chat_excel(question, answer, chart=chart, rows=rows)
+    elif artifact_type == "csv":
+        rows = rows_for_export(tool_results, files, chart)
+        data = build_csv_report(rows)
     else:
-        st.download_button(
-            "Descargar PDF de prueba",
-            data=pdf,
-            file_name="obsagent-borrador.pdf",
-            mime="application/pdf",
-            key=f"{prefix}draft_pdf_{index}",
-            on_click="ignore",
-            help="Borrador no verificado automáticamente.",
-        )
-    try:
-        excel = build_chat_excel(question, answer, display_trace_value(trace))
-    except ValueError as error:
-        st.error(f"No se pudo preparar el Excel de prueba: {error}")
+        raise ValueError(f"Formato de archivo no compatible: {artifact_type}")
+    label, file_name, mime = ARTIFACT_DOWNLOADS[artifact_type]
+    return {
+        "type": artifact_type,
+        "label": label,
+        "file_name": file_name,
+        "mime": mime,
+        "data": data,
+    }
+
+
+def _render_artifact_download(
+    message: dict[str, Any], index: int, prefix: str, source_id: str
+) -> None:
+    artifact = message.get("artifact")
+    if not isinstance(artifact, dict) or artifact.get("type") not in ARTIFACT_DOWNLOADS:
         return
     st.download_button(
-        "Descargar Excel de prueba",
-        data=excel,
-        file_name="obsagent-borrador.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"{prefix}draft_excel_{index}",
+        artifact["label"],
+        data=artifact["data"],
+        file_name=artifact["file_name"],
+        mime=artifact["mime"],
+        key=f"{prefix}download_{source_id[:8]}_{artifact['type']}_{index}",
         on_click="ignore",
-        help="Borrador no verificado automáticamente.",
     )
+
+
+def _requests_chart(question: str) -> bool:
+    normalized = question.casefold()
+    return any(term in normalized for term in ("gráfic", "grafic", "chart", "visualiza"))
+
+
+def _is_artifact_choice_question(sentence: str) -> bool:
+    normalized = sentence.casefold()
+    return (
+        ("?" in sentence or "¿" in sentence)
+        and any(
+            term in normalized
+            for term in ("formato", "prefieres", "prefiere", "deseas", "desea", "quieres", "quiere")
+        )
+        and any(
+            term in normalized
+            for term in ("pptx", "powerpoint", "pdf", "xlsx", "excel", "csv")
+        )
+    )
+
+
+def _answer_requests_clarification(answer: str) -> bool:
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÜ¿])|\n+", answer)
+    return any(
+        ("?" in sentence or "¿" in sentence)
+        and not _is_artifact_choice_question(sentence)
+        for sentence in sentences
+    )
+
+
+def _remove_unavailable_artifact_claims(answer: str) -> str:
+    denial_phrases = (
+        "no se ha descargado",
+        "no se ha generado",
+        "no se ha creado",
+        "no permiten crear",
+        "no permite crear",
+        "no puedo cumplir",
+        "no puedo generar",
+        "no puedo crear",
+        "no puedo entregar",
+        "no es posible generar",
+        "no está disponible",
+        "no esta disponible",
+        "incompleta para generar",
+        "incompleto para generar",
+    )
+    workflow_phrases = (
+        "publish_report",
+        "herramienta",
+        "interfaz",
+        "opción de generar",
+        "opcion de generar",
+        "reportes locales",
+        "selecciona el formato",
+        "seleccionar el formato",
+        "confirma la exportación",
+        "confirma la exportacion",
+        "no es necesario invocar",
+        "se descargará",
+        "se descargara",
+        "descargará automáticamente",
+        "descargara automaticamente",
+        "desde la aplicación",
+        "desde la aplicacion",
+        "resumen anterior",
+    )
+    artifact_terms = (
+        "archivo",
+        "pptx",
+        "powerpoint",
+        "presentación",
+        "presentacion",
+        "exportación",
+        "exportacion",
+        "descarga",
+        "herramientas disponibles",
+    )
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÜ¿])|\n+", answer)
+    remaining = [
+        sentence.strip()
+        for sentence in sentences
+        if sentence.strip()
+        and not _is_artifact_choice_question(sentence)
+        and not any(
+            phrase in sentence.casefold() for phrase in workflow_phrases
+        )
+        and not (
+            any(phrase in sentence.casefold() for phrase in denial_phrases)
+            and any(term in sentence.casefold() for term in artifact_terms)
+        )
+    ]
+    return " ".join(remaining) or "El archivo solicitado se generó con la evidencia disponible."
 
 
 def select_view(view: str) -> None:
@@ -229,17 +399,58 @@ def render_conversation(
     service: QueryService, state_key: str, *, dashboard_context: dict[str, Any] | None = None,
     source_path: str | None = None, widget_prefix: str | None = None,
 ) -> None:
-    if state_key not in st.session_state:
-        st.session_state[state_key] = []
-    messages = st.session_state[state_key]
-    dashboard = dashboard_context is not None
+    all_messages = st.session_state.setdefault(state_key, [])
+    fraud_chat = state_key == "fraud_messages"
+    dashboard = dashboard_context is not None and not fraud_chat
     prefix = widget_prefix if widget_prefix is not None else ("dashboard_" if dashboard else "")
+    pending_requests = st.session_state.setdefault(f"{state_key}_pending_requests", {})
+    for message in all_messages:
+        message.pop("trace", None)
+        message.pop("presentation", None)
 
+    if st.button(
+        "Borrar conversación",
+        key=f"{prefix}clear_conversation",
+        on_click=_clear_conversation,
+        args=(state_key, prefix),
+    ):
+        return
+
+    st.caption(
+        "El historial y los archivos cargados se conservan solo durante esta "
+        "sesión; «Borrar conversación» los elimina."
+    )
+    files = _render_file_uploads(prefix)
+    source_id = conversation_source_id(source_path, dashboard_context, files)
+    messages = [
+        message for message in all_messages
+        if message.get("source_id") == source_id
+    ]
+    source_changed = any(
+        message.get("source_id") != source_id for message in all_messages
+    )
+    if source_changed:
+        st.info(
+            "Cambió la fuente o el contexto. Para evitar mezclar datos, el "
+            "historial anterior no se usará en esta conversación."
+        )
+    suggestions_slot = st.empty()
+    suggested_question = None
     if not messages:
         st.info("Escribe una pregunta sobre la vista actual." if dashboard else
                 "Empieza con una pregunta, por ejemplo: «¿Qué cosechas tienen la mayor tasa de morosidad?»")
-    if st.button("Borrar conversación", key=f"{prefix}clear_conversation"):
-        messages.clear()
+        suggestion_group = (
+            "fraud" if fraud_chat else "dashboard" if dashboard else "portfolio"
+        )
+        with suggestions_slot.container():
+            suggested_question = st.pills(
+                "Preguntas sugeridas",
+                SUGGESTED_QUESTIONS[suggestion_group],
+                key=f"{prefix}suggested_questions_{source_id[:8]}",
+                selection_mode="single",
+                width="stretch",
+                wrap=True,
+            )
 
     for index, message in enumerate(messages):
         with st.chat_message(message["role"]):
@@ -249,57 +460,64 @@ def render_conversation(
             st.markdown(content)
             if chart := message.get("chart"):
                 render_response_chart(chart)
-            if trace := message.get("trace"):
-                render_trace(trace, content)
-                question = message.get("question")
-                if question is None and index > 0:
-                    question = messages[index - 1]["content"]
-                render_draft_download(question or "", content, trace, index, prefix)
+            if message["role"] == "assistant":
+                if message.get("context_notice"):
+                    st.info(message["context_notice"])
+                if message.get("artifact"):
+                    st.success("El archivo solicitado está listo para descargar.")
+                _render_artifact_download(
+                    message, index, prefix, source_id
+                )
 
     prompt = st.chat_input(
+        "Pregunta sobre estos resultados de fraude" if fraud_chat else
         "Pregunta sobre los datos del panel" if dashboard else
         "Por ejemplo: Compara cosechas recientes por tasa de morosidad",
         key=f"{prefix}chat_input",
     )
+    prompt = prompt or suggested_question
     if not prompt:
         return
-    prior_messages = messages[-2:]
-    if dashboard and any(
-        message.get("dashboard_context") != dashboard_context or message.get("source_path") != source_path
-        for message in prior_messages
-    ):
-        prior_messages = []
-    messages.append({
-        "role": "user", "content": prompt, "dashboard_context": dashboard_context,
-        "source_path": source_path,
+    suggestions_slot.empty()
+    try:
+        request, context_omitted = build_agent_request(
+            prompt, all_messages, source_id, files, dashboard_context
+        )
+    except ValueError as error:
+        st.error(str(error))
+        return
+
+    pending_task = pending_requests.get(source_id)
+    if pending_task:
+        artifact_question = "\n".join(
+            [pending_task["question"], *pending_task.get("clarifications", []), prompt]
+        )
+    else:
+        artifact_question = prompt
+    all_messages.append({
+        "role": "user",
+        "content": prompt,
+        "source_id": source_id,
+        "attachment_names": [file.name for file in files],
     })
     with st.chat_message("user"):
         st.markdown(prompt)
     with st.chat_message("assistant"):
         with st.spinner("Analizando tu consulta y preparando la respuesta..."):
             try:
-                history = "\n".join(
-                    f'{("Usuario" if message["role"] == "user" else "Asistente")}: '
-                    f'{message["content"]}' for message in prior_messages
-                )
-                request = prompt
-                if history:
-                    request = f"Conversación hasta ahora:\n{history}\n\nÚltima consulta del usuario: {prompt}"
-                if dashboard_context is not None:
-                    request = (
-                        "La consulta procede del panel. Usa el contexto siguiente para interpretar "
-                        "referencias a la vista; no supongas que todos los gráficos tienen los mismos "
-                        "filtros. Para datos no incluidos, consulta las herramientas. "
-                        "Una solicitud explícita del usuario puede pedir otro alcance.\n"
-                        f"Contexto del panel: {json.dumps(dashboard_context, ensure_ascii=False)}\n\n"
-                        f"{request}"
-                    )
                 result = asyncio.run(service.query(request))
                 answer = display_answer(result["final_answer"])
                 if not answer:
                     st.warning("El agente no generó una respuesta.")
                     return
-                tool_results = result["research_findings"]["tool_results"]
+                findings = result.get("research_findings")
+                if not isinstance(findings, dict):
+                    raise ValueError("El agente devolvió resultados de investigación no válidos.")
+                tool_results = findings.get("tool_results")
+                if not isinstance(tool_results, list) or any(
+                    not isinstance(call, dict) for call in tool_results
+                ):
+                    raise ValueError("El agente devolvió resultados de herramientas no válidos.")
                 if (dashboard_context and dashboard_context.get("tipo") == "deteccion_fraude_c45") or any(
                     call.get("tool") == "detectar_fraude" for call in tool_results
                 ):
@@ -307,28 +525,133 @@ def render_conversation(
                         "**Las clasificaciones son resultados del modelo C4.5; no "
                         "confirman fraude ni sustituyen una revisión operativa.**\n\n" + answer
                     )
-                st.markdown(answer)
                 chart = build_response_chart(
                     tool_results,
                     prompt, KPI_LABELS, NON_PERCENTAGE_METRICS,
                 )
+                chart_spec = result.get("chart_spec")
+                needs_clarification = result.get("needs_clarification", False)
+                artifact_type = result.get("artifact_type")
+                explicit_artifact_type = (
+                    requested_artifact_type(prompt)
+                    or requested_artifact_type(artifact_question)
+                )
+                chart_error = None
+                if chart_spec is not None and files:
+                    try:
+                        chart = build_uploaded_file_chart(files, chart_spec)
+                    except ValueError as error:
+                        chart_error = error
+                if chart_error or (_requests_chart(prompt) and chart is None):
+                    needs_clarification = True
+                    artifact_type = None
+                    chart_spec = None
+                    answer += (
+                        "\n\nNo pude crear la gráfica con los datos disponibles. "
+                        "Indica qué columna usar como categoría y cuál como valor."
+                    )
+                    st.warning(
+                        str(chart_error)
+                        if chart_error
+                        else "La consulta no produjo datos compatibles con una gráfica."
+                    )
+                has_research_evidence = any(
+                    call.get("result")
+                    and not (
+                        isinstance(call.get("result"), dict)
+                        and call["result"].get("error")
+                    )
+                    for call in tool_results
+                )
+                has_available_evidence = (
+                    chart is not None or bool(files) or has_research_evidence
+                )
+                if (
+                    needs_clarification
+                    and explicit_artifact_type
+                    and has_available_evidence
+                    and chart_error is None
+                    and not (_requests_chart(prompt) and chart is None)
+                    and not _answer_requests_clarification(answer)
+                ):
+                    needs_clarification = False
+                if needs_clarification:
+                    artifact_type = None
+                    if pending_task:
+                        clarifications = [
+                            *pending_task.get("clarifications", []), prompt
+                        ]
+                        original_question = pending_task["question"]
+                    else:
+                        clarifications = []
+                        original_question = prompt
+                    pending_requests[source_id] = {
+                        "question": original_question,
+                        "clarifications": clarifications,
+                    }
+                else:
+                    pending_requests.pop(source_id, None)
+                    if explicit_artifact_type:
+                        artifact_type = explicit_artifact_type
+                        if requested_artifact_type(prompt):
+                            artifact_question = prompt
+                    else:
+                        artifact_type = (
+                            requested_artifact_type(artifact_question) or artifact_type
+                        )
+
+                message = {
+                    "role": "assistant",
+                    "content": answer,
+                    "question": prompt,
+                    "chart": chart,
+                    "source_id": source_id,
+                    "needs_clarification": needs_clarification,
+                }
+                if context_omitted:
+                    message["context_notice"] = (
+                        "Parte del historial, del contexto del panel o de los "
+                        "archivos adjuntos se recortó para respetar el límite de "
+                        "contexto. Si falta un dato necesario, vuelve a compartirlo."
+                    )
+                all_messages.append(message)
+                if artifact_type:
+                    try:
+                        artifact_label = ARTIFACT_DOWNLOADS[artifact_type][0]
+                        generation_label = artifact_label.removeprefix("Descargar ")
+                        artifact_answer = _remove_unavailable_artifact_claims(answer)
+                        with st.spinner(f"Generando {generation_label}..."):
+                            message["artifact"] = _make_artifact(
+                                service,
+                                artifact_type,
+                                artifact_question,
+                                artifact_answer,
+                                chart,
+                                chart_spec,
+                                tool_results,
+                                files,
+                            )
+                        answer = artifact_answer
+                        message["content"] = answer
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        KeyError,
+                        OSError,
+                        requests.exceptions.RequestException,
+                    ) as error:
+                        st.error(f"No se pudo generar el archivo: {error}")
+                st.markdown(answer)
+                render_research_notices(findings)
                 if chart:
                     render_response_chart(chart)
-                trace = {
-                    "tool_results": result["research_findings"]["tool_results"],
-                    "dictionary_warning": result["research_findings"].get("dictionary_warning"),
-                    "builder_used": True,
-                    "timings_ms": result.get("timings_ms"),
-                }
-                if dashboard_context is not None:
-                    trace["dashboard_context"] = dashboard_context
-                render_trace(trace, answer)
-                messages.append({
-                    "role": "assistant", "content": answer, "question": prompt,
-                    "chart": chart, "trace": trace, "dashboard_context": dashboard_context,
-                    "source_path": source_path,
-                })
-                render_draft_download(prompt, answer, trace, len(messages) - 1, prefix)
+                if message.get("context_notice"):
+                    st.info(message["context_notice"])
+                if message.get("artifact"):
+                    st.success("El archivo solicitado está listo para descargar.")
+                _render_artifact_download(
+                    message, len(messages), prefix, source_id
+                )
             except (RuntimeError, ValueError, KeyError, requests.exceptions.RequestException) as error:
                 show_error(error)
 
@@ -338,6 +661,7 @@ st.set_page_config(
     page_icon=":material/monitoring:",
     layout="wide",
 )
+st.logo(BytesIO(banamex_logo_png()), size="large")
 hero_style, hero_markup = (
     """
     <style>
@@ -355,24 +679,7 @@ hero_style, hero_markup = (
     .obs-hero__brand {
         align-items: center;
         display: flex;
-        gap: 0.6rem;
         margin-bottom: 1.35rem;
-    }
-    .obs-hero__logo {
-        height: 1.65rem;
-        width: 1.65rem;
-    }
-    .obs-hero__wordmark {
-        color: #FFFFFF;
-        font-size: 0.85rem;
-        font-weight: 700;
-        letter-spacing: -0.02em;
-    }
-    .obs-hero__divider {
-        background: rgba(255, 255, 255, 0.34);
-        height: 1rem;
-        margin: 0 0.25rem;
-        width: 1px;
     }
     .obs-hero__product {
         color: #DDE6E4;
@@ -399,26 +706,6 @@ hero_style, hero_markup = (
         margin: 0;
         max-width: 42rem;
     }
-    .obs-sidebar__brand {
-        align-items: center;
-        display: flex;
-        gap: 0.5rem;
-        margin-bottom: 0.15rem;
-    }
-    .obs-sidebar__logo {
-        height: 1.35rem;
-        width: 1.35rem;
-    }
-    .obs-sidebar__wordmark {
-        color: #0B2030;
-        font-size: 0.9rem;
-        font-weight: 700;
-    }
-    .obs-sidebar__product {
-        color: #40505D;
-        font-size: 0.75rem;
-        margin-left: 1.85rem;
-    }
     @media (prefers-reduced-motion: no-preference) {
         .obs-hero {
             animation: obs-hero-enter 220ms ease-out;
@@ -431,17 +718,6 @@ hero_style, hero_markup = (
     </style>
     <header class="obs-hero">
         <div class="obs-hero__brand">
-            <svg class="obs-hero__logo" role="img" aria-label="Banamex" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-                <g fill="#E6003C">
-                    <circle cx="20" cy="5.5" r="4.3"/><circle cx="30.3" cy="9.7" r="4.3"/>
-                    <circle cx="34.5" cy="20" r="4.3"/><circle cx="30.3" cy="30.3" r="4.3"/>
-                    <circle cx="20" cy="34.5" r="4.3"/><circle cx="9.7" cy="30.3" r="4.3"/>
-                    <circle cx="5.5" cy="20" r="4.3"/><circle cx="9.7" cy="9.7" r="4.3"/>
-                    <circle cx="20" cy="20" r="3.3"/>
-                </g>
-            </svg>
-            <span class="obs-hero__wordmark">Banamex</span>
-            <span class="obs-hero__divider"></span>
             <span class="obs-hero__product">ObsAgent · Inteligencia de cartera</span>
         </div>
         <div class="obs-hero__label">Claridad en la complejidad</div>
@@ -456,24 +732,6 @@ hero_slot.markdown(hero_markup, unsafe_allow_html=True)
 
 default_path = os.getenv("OBSAGENT_CHROMA_PATH", str(DEFAULT_CHROMA_PATH))
 with st.sidebar:
-    st.markdown(
-        """
-        <div class="obs-sidebar__brand">
-            <svg class="obs-sidebar__logo" role="img" aria-label="Banamex" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-                <g fill="#E6003C">
-                    <circle cx="20" cy="5.5" r="4.3"/><circle cx="30.3" cy="9.7" r="4.3"/>
-                    <circle cx="34.5" cy="20" r="4.3"/><circle cx="30.3" cy="30.3" r="4.3"/>
-                    <circle cx="20" cy="34.5" r="4.3"/><circle cx="9.7" cy="30.3" r="4.3"/>
-                    <circle cx="5.5" cy="20" r="4.3"/><circle cx="9.7" cy="9.7" r="4.3"/>
-                    <circle cx="20" cy="20" r="3.3"/>
-                </g>
-            </svg>
-            <span class="obs-sidebar__wordmark">Banamex</span>
-        </div>
-        <div class="obs-sidebar__product">ObsAgent · Inteligencia de cartera</div>
-        """,
-        unsafe_allow_html=True,
-    )
     st.divider()
     st.subheader("Origen de datos")
     chroma_path = st.text_input(
@@ -491,9 +749,8 @@ except (RuntimeError, ValueError, requests.exceptions.RequestException) as error
     show_error(error)
     st.stop()
 
-home_tab, chat_tab, dashboard_tab, fraud_tab, evaluation_tab, capabilities_tab = st.tabs(
-    ["Inicio", "Conversar con ObsAgent", "Panel de cartera", "Detección de fraude",
-     "Evaluación sintética", "Cómo funciona"],
+home_tab, capabilities_tab, chat_tab, dashboard_tab, fraud_tab = st.tabs(
+    ["Inicio", "Cómo funciona", "Conversar con ObsAgent", "Panel de cartera", "Detección de fraude"],
     on_change="rerun",
     key="obsagent_tabs",
 )
@@ -504,21 +761,20 @@ with home_tab:
     st.badge("Inteligencia de cartera", icon=":material/analytics:", color="blue")
     st.subheader("Tu espacio de inteligencia de cartera")
     st.caption(
-        "Explora indicadores, plantea preguntas y revisa cómo se obtuvo cada respuesta."
+        "Explora indicadores, plantea preguntas y genera informes de cartera."
     )
-    explore, ask, inspect = st.columns(3)
-    with explore:
+    explain, ask, explore, detect = st.columns(4)
+    with explain:
         with st.container(border=True, height="stretch"):
-            st.markdown("### :material/monitoring: Explora la cartera")
+            st.markdown("### :material/fact_check: Entiende el proceso")
             st.caption(
-                "Consulta indicadores, compara cosechas y visualiza su distribución."
+                "Conoce las herramientas disponibles y los límites del flujo actual."
             )
             st.button(
-                "Abrir panel",
-                key="home_dashboard",
+                "Ver capacidades",
+                key="home_capabilities",
                 on_click=select_view,
-                args=("Panel de cartera",),
-                type="primary",
+                args=("Cómo funciona",),
                 icon=":material/arrow_forward:",
                 width="stretch",
             )
@@ -536,17 +792,32 @@ with home_tab:
                 icon=":material/arrow_forward:",
                 width="stretch",
             )
-    with inspect:
+    with explore:
         with st.container(border=True, height="stretch"):
-            st.markdown("### :material/fact_check: Entiende el proceso")
+            st.markdown("### :material/monitoring: Explora la cartera")
             st.caption(
-                "Conoce las herramientas disponibles y los límites del flujo actual."
+                "Consulta indicadores, compara cosechas y visualiza su distribución."
             )
             st.button(
-                "Ver capacidades",
-                key="home_capabilities",
+                "Abrir panel",
+                key="home_dashboard",
                 on_click=select_view,
-                args=("Cómo funciona",),
+                args=("Panel de cartera",),
+                type="primary",
+                icon=":material/arrow_forward:",
+                width="stretch",
+            )
+    with detect:
+        with st.container(border=True, height="stretch"):
+            st.markdown("### :material/security: Detecta fraude")
+            st.caption(
+                "Clasifica transacciones con el detector C4.5 disponible."
+            )
+            st.button(
+                "Analizar transacciones",
+                key="home_fraud",
+                on_click=select_view,
+                args=("Detección de fraude",),
                 icon=":material/arrow_forward:",
                 width="stretch",
             )
@@ -562,13 +833,13 @@ with chat_tab:
         "ObsAgent te ayuda a analizar tu cartera."
     )
     if chat_tab.open:
-        render_conversation(service, "obsagent_messages")
+        render_conversation(service, "obsagent_messages", source_path=chroma_path)
 
 with capabilities_tab:
-    st.subheader("Capacidades y trazabilidad")
+    st.subheader("Capacidades del agente")
     st.caption(
-                "La disponibilidad de una herramienta no garantiza que el modelo la use "
-                "en cada consulta. Revisa la trazabilidad debajo de cada respuesta."
+        "La disponibilidad de una herramienta no garantiza que el modelo la use "
+        "en cada consulta."
     )
     left, right = st.columns(2)
     with left:
@@ -611,37 +882,9 @@ with capabilities_tab:
                     st.markdown("### :material/shield: Límites")
                     st.write(
                         "El modelo puede equivocarse, elegir una herramienta incorrecta "
-                        "o responder sin usar ninguna. Comprueba los argumentos, "
-                        "resultados y errores antes de tomar decisiones."
+                        "o responder sin usar ninguna. Contrasta la respuesta con el "
+                        "indicador, periodo y filtros solicitados."
                     )
-
-with evaluation_tab:
-    if evaluation_tab.open:
-        st.subheader("Evaluación sintética del agente", icon=":material/science:")
-        st.caption(
-            "Ejecuta dos consultas con datos y diccionario inventados en una colección temporal. "
-            "Se envían al servidor Ollama configurado, que puede ser remoto. "
-            "La detección de cifras solo comprueba su presencia, no su significado."
-        )
-        if st.button("Ejecutar evaluación sintética", key="run_synthetic_evaluation"):
-            with st.spinner("Evaluando investigador y redactor..."):
-                try:
-                    st.session_state["synthetic_evaluation"] = asyncio.run(run_synthetic_evaluation())
-                except (RuntimeError, ValueError, requests.exceptions.RequestException) as error:
-                    show_error(error)
-        if reports := st.session_state.get("synthetic_evaluation"):
-            for report in reports:
-                st.markdown(f"**{report['caso']}**")
-                if "error" in report:
-                    st.error(report["error"])
-                else:
-                    st.write(
-                        f"Herramienta: {'sí' if report['herramienta_correcta'] else 'no'} · "
-                        f"Evidencia: {'correcta' if report['evidencia_correcta'] else 'incorrecta'} · "
-                        f"Cifras presentes: {'sí' if report['cifras_presentes'] else 'no'} · "
-                        f"Errores de herramientas: {report['errores_herramientas']}"
-                    )
-                    st.caption(report["respuesta"])
 
 with fraud_tab:
     if fraud_tab.open:
@@ -686,11 +929,13 @@ with fraud_tab:
                 elif st.button("Analizar transacciones", key="run_fraud_detection"):
                     try:
                         transactions = frame.loc[:, features].to_dict(orient="records")
-                        with st.spinner("Entrenando el modelo y analizando transacciones..."):
+                        with st.spinner(
+                            "Clasificando y explicando las transacciones..."
+                        ):
                             st.session_state["fraud_detection_result"] = asyncio.run(
                                 service.detect_fraud(transactions)
                             )
-                    except (OSError, ValueError) as error:
+                    except (OSError, RuntimeError, ValueError) as error:
                         st.error(f"No se pudo analizar el archivo: {error}")
             except (OSError, ValueError) as error:
                 st.error(f"No se pudo leer el CSV: {error}")
@@ -698,6 +943,9 @@ with fraud_tab:
         fraud_result = st.session_state.get("fraud_detection_result")
         if fraud_result:
             st.warning(fraud_result["aviso"])
+            interpretation = fraud_result.get("interpretation")
+            if isinstance(interpretation, str) and interpretation.strip():
+                st.info(interpretation)
             st.dataframe(
                 [{
                     "Transacción": row["transaccion"],
@@ -736,13 +984,14 @@ with dashboard_tab:
             help="Abrir el detector de transacciones C4.5.",
         )
         try:
-            cohorts = load_dashboard_cohorts(chroma_path)
+            dashboard_snapshot = load_dashboard_snapshot(chroma_path)
+            cohorts = dashboard_snapshot["cohorts"]
             if not cohorts:
                 st.info("No hay datos agregados disponibles para el panel.")
                 st.stop()
 
             segment_filters: dict[str, str] = {}
-            dimensions = load_dashboard_dimensions(chroma_path)
+            dimensions = dashboard_snapshot["dimensions"]
             with st.container(border=True):
                 st.markdown("#### :material/tune: Segmentos")
                 st.caption("Elige producto, canal o estrategia para acotar la vista.")
@@ -868,7 +1117,7 @@ with dashboard_tab:
                     )
                     if quality["status"] != "checks_completed":
                         st.warning("La revisión del CSV encontró incidencias; consulta el detalle.")
-                    st.json(display_trace_value(quality))
+                    st.json(display_value(quality))
             small_cohorts = []
             if minimum is not None and mob is not None:
                 small_cohorts = [
@@ -884,82 +1133,6 @@ with dashboard_tab:
                         f"en MOB {mob}: {details}. Se muestran hasta 10."
                     )
 
-            st.markdown("#### Alertas de cartera por segmento")
-            st.caption(
-                "Comparación exploratoria entre segmentos de una misma cosecha y MOB; "
-                "un valor atípico no indica fraude ni demuestra una causa."
-            )
-            if st.checkbox("Analizar alertas por segmento", key="dashboard_alerts_enabled"):
-                alert_group = st.selectbox(
-                    "Comparar segmentos por",
-                    options=["product", "channel", "strategy"],
-                    format_func=lambda name: {
-                        "product": "Producto", "channel": "Canal", "strategy": "Estrategia",
-                    }[name],
-                    key="dashboard_alert_group",
-                )
-                alert_metric = st.selectbox(
-                    "Indicador de alerta",
-                    options=["delinquency_rate_amount", "delinquency_rate_accounts"],
-                    format_func=lambda name: KPI_LABELS[name],
-                    key="dashboard_alert_metric",
-                )
-                alert_minimum = st.number_input(
-                    "Mínimo de cuentas por segmento",
-                    min_value=1, value=None, step=1, key="dashboard_alert_minimum",
-                    placeholder="Define un mínimo",
-                )
-                if vintage is None or mob is None:
-                    st.info("Selecciona una cosecha y un MOB para comparar segmentos equivalentes.")
-                elif alert_group in segment_filters:
-                    st.info("Quita el filtro de la dimensión que quieres comparar.")
-                elif alert_minimum is None:
-                    st.info("Define el mínimo de cuentas para evaluar los segmentos.")
-                else:
-                    alert_filters = {**segment_filters, "vintage": vintage, "mob": mob}
-                    alerts = load_portfolio_alerts(
-                        chroma_path, alert_group, alert_metric,
-                        tuple(sorted(alert_filters.items())), int(alert_minimum),
-                    )
-                    st.caption(
-                        f"Cosecha {vintage}, MOB {mob}; filtros de segmento: "
-                        f"{segment_filters or 'ninguno'}. Pares elegibles: {alerts['peer_count']}; "
-                        f"excluidos por mínimo, denominador o valores inválidos: {alerts['excluded_count']}. "
-                        "IQR con cuartiles por mitades ordenadas y límites Q1/Q3 ± 1.5 IQR; "
-                        "sin umbral regulatorio. Los resultados dependen de la calidad y cobertura de los datos."
-                    )
-                    if alerts["status"] == "insufficient_peers":
-                        st.info("Se requieren al menos cuatro segmentos elegibles para calcular alertas.")
-                    elif alerts["status"] == "zero_iqr":
-                        st.info("El IQR es cero; no se clasifican valores atípicos.")
-                    else:
-                        st.caption(
-                            f"Q1: {alerts['q1']:.2%}; Q3: {alerts['q3']:.2%}; "
-                            f"límites: {alerts['lower']:.2%} a {alerts['upper']:.2%}."
-                        )
-                        if alerts["peer_count"] < 8:
-                            st.warning("Menos de ocho segmentos elegibles: resultado especialmente exploratorio.")
-                        if not alerts["candidates"]:
-                            st.info("No se encontraron segmentos fuera de los límites IQR.")
-                        else:
-                            st.dataframe(
-                                [{
-                                    "Segmento": row[alert_group],
-                                    "Dirección": "Alta" if row["anomaly"] == "high" else "Baja",
-                                    "Tasa": f"{row['metrics'][alert_metric]:.2%}",
-                                    "Numerador": row["measures"][alerts["numerator"]],
-                                    "Denominador": row["measures"][alerts["denominator"]],
-                                    "Cuentas": row["measures"]["accounts"],
-                                } for row in alerts["candidates"]],
-                                hide_index=True, width="stretch",
-                                alt="Alertas exploratorias de morosidad por segmento",
-                            )
-                            st.caption(
-                                f"Numerador: {display_trace_value({alerts['numerator']: 0}).popitem()[0]}; "
-                                f"denominador: {display_trace_value({alerts['denominator']: 0}).popitem()[0]}."
-                            )
-
-            dashboard_chat_slot = st.container()
             st.markdown("#### Evolución por mes en libros")
             st.caption(
                 "Se muestran todos los meses disponibles para la cosecha seleccionada; "
@@ -1132,7 +1305,7 @@ with dashboard_tab:
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     key="dashboard_excel",
                     on_click="ignore",
-                    help="Borrador no verificado; no incluye la comparación interactiva de cosechas.",
+                    help="No incluye la comparación interactiva de cosechas.",
                 )
             except ValueError as error:
                 st.error(f"No se pudo preparar el Excel del panel: {error}")
@@ -1230,16 +1403,15 @@ with dashboard_tab:
                     ],
                 },
             }
-            with dashboard_chat_slot:
-                st.markdown("#### Pregúntale a ObsAgent sobre esta vista")
-                st.caption(
-                    "Se envían al servidor Ollama configurado los filtros, el indicador, "
-                    "la comparación, la clasificación y los avisos visibles. La evolución completa se consulta con "
-                    "herramientas cuando sea necesaria."
-                )
-                render_conversation(
-                    service, "dashboard_messages", dashboard_context=dashboard_context, source_path=chroma_path
-                )
+            st.markdown("#### Pregúntale a ObsAgent sobre esta vista")
+            st.caption(
+                "Se envían al servidor Ollama configurado los filtros, el indicador, "
+                "la comparación, la clasificación y los avisos visibles. La evolución completa se consulta con "
+                "herramientas cuando sea necesaria."
+            )
+            render_conversation(
+                service, "dashboard_messages", dashboard_context=dashboard_context, source_path=chroma_path
+            )
         except (
             RuntimeError,
             ValueError,
