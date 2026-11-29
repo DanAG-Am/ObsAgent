@@ -1,0 +1,1076 @@
+from pathlib import Path
+import hashlib
+from io import BytesIO
+import json
+from unittest.mock import AsyncMock, patch
+
+import streamlit as st
+from openpyxl import load_workbook
+from pptx import Presentation
+from pypdf import PdfReader
+from streamlit.testing.v1 import AppTest
+
+from multi_agent_framework.query_service import QueryService
+
+
+def _request_payload(query_call):
+    return json.loads(query_call.args[0])
+
+
+def test_dashboard_uses_available_filters_and_reuses_cohort_data():
+    rows = [
+        {
+            "vintage": 202401,
+            "mob": 0,
+            "measures": {"accounts": 10, "enrolled_amount": 100, "net_chargeoff_amount": 10},
+            "metrics": {"delinquency_rate_amount": None, "net_chargeoff_rate": 0.1},
+            "row_count": 1,
+        },
+        {
+            "vintage": 202401,
+            "mob": 1,
+            "measures": {"accounts": 15, "enrolled_amount": 100, "net_chargeoff_amount": 20},
+            "metrics": {"delinquency_rate_amount": None, "net_chargeoff_rate": 0.2},
+            "row_count": 1,
+        },
+        {
+            "vintage": 202402,
+            "mob": 2,
+            "measures": {"accounts": 20, "enrolled_amount": 400, "net_chargeoff_amount": 20},
+            "metrics": {"delinquency_rate_amount": None, "net_chargeoff_rate": 0.05},
+            "row_count": 1,
+        },
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(
+            QueryService, "get_dashboard_snapshot", new_callable=AsyncMock,
+            return_value={
+                "cohorts": rows,
+                "dimensions": {"product": ["A"], "channel": ["Web"], "strategy": ["S"]},
+            },
+        ) as load,
+        patch.object(st, "altair_chart", wraps=st.altair_chart) as chart,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        assert any('<header class="obs-hero">' in item.value for item in app.markdown)
+        assert all("cómo se obtuvo" not in caption.value.casefold() for caption in app.caption)
+        app.button(key="home_dashboard").click().run()
+        assert not app.exception
+        assert not any('<header class="obs-hero">' in item.value for item in app.markdown)
+        assert app.selectbox(key="dashboard_vintage").options == ["Todas", "202401", "202402"]
+        assert app.selectbox(key="dashboard_mob").options == ["Todos", "0", "1", "2"]
+        app.selectbox(key="dashboard_vintage").select(202401).run()
+        assert app.selectbox(key="dashboard_mob").options == ["Todos", "0", "1"]
+        app.selectbox(key="dashboard_mob").select(0).run()
+        assert not app.exception
+        assert any(metric.value == "10" for metric in app.metric)
+        app.selectbox(key="dashboard_metric").select("net_chargeoff_rate").run()
+        assert not app.exception
+        assert any(metric.value == "10.00%" for metric in app.metric)
+        indicator_chart, accounts_chart = [call.args[0] for call in chart.call_args_list[-2:]]
+        expected = [
+            {"MOB": 0, "Cosecha": "202401", "Indicador": 10.0, "Cuentas": 10},
+            {"MOB": 1, "Cosecha": "202401", "Indicador": 20.0, "Cuentas": 15},
+        ]
+        assert indicator_chart.data.values == expected
+        assert accounts_chart.data.values == expected
+        workbook = load_workbook(BytesIO(download.call_args.kwargs["data"]), data_only=False)
+        assert workbook.sheetnames == ["Resumen", "Evolución", "Clasificación", "Gráficas"]
+        assert workbook.active.title == "Gráficas"
+        assert len(workbook["Gráficas"]._charts) == 3
+        assert workbook["Resumen"]["B2"].value == 202401
+        assert workbook["Resumen"]["B3"].value == 0
+        assert workbook["Resumen"]["B4"].value == 0.1
+        assert workbook["Evolución"].max_row == 3
+        assert workbook["Clasificación"].max_row == 3
+        workbook.close()
+        load.assert_awaited_once()
+
+
+def test_chat_navigation_summarizes_tool_errors_without_details():
+    result = {
+        "final_answer": "No hay resultados válidos.",
+        "research_findings": {
+            "tool_results": [
+                {
+                    "tool": "portfolio_kpis",
+                    "arguments": {"filters": {"vintage": 2024}},
+                    "result": {"error": "Filtro no válido"},
+                }
+            ]
+        },
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result) as query,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        assert not app.exception
+        assert app.session_state["obsagent_tabs"] == "Inicio"
+        app.button(key="home_chat").click().run()
+        assert not app.exception
+        assert app.session_state["obsagent_tabs"] == "Conversar con ObsAgent"
+        chat_questions = next(
+            pill for pill in app.pills
+            if pill.key.startswith("suggested_questions_")
+        )
+        assert len(chat_questions.options) == 5
+        app.chat_input[0].set_value("Compare vintage 2024").run()
+        assert not app.exception
+        payload = _request_payload(query.await_args)
+        assert payload["pregunta_actual"] == "Compare vintage 2024"
+        assert payload["historial_previo"] == []
+        assert any("respuesta podría estar incompleta" in warning.value for warning in app.warning)
+        assert not any(error.value == "Filtro no válido" for error in app.error)
+        assert all(expander.label != "Cómo se obtuvo esta respuesta" for expander in app.expander)
+        assert "trace" not in app.session_state["obsagent_messages"][-1]
+        assert not download.call_args_list
+        app.run()
+        assert not app.exception
+        assert all(error.value != "Filtro no válido" for error in app.error)
+        assert not download.call_args_list
+
+
+def test_selecting_a_predefined_question_sends_it_to_the_agent():
+    result = {
+        "final_answer": "Resumen de los principales indicadores.",
+        "needs_clarification": False,
+        "artifact_type": None,
+        "research_findings": {"tool_results": []},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result) as query,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        question = app.pills[0].options[0]
+
+        app.pills[0].select(question).run()
+
+        assert not app.exception
+        assert _request_payload(query.await_args)["pregunta_actual"] == question
+        assert app.session_state["obsagent_messages"][0]["content"] == question
+        assert not app.pills
+
+
+def test_agent_generates_only_requested_pdf_and_csv_and_keeps_follow_up_history():
+    results = [
+        {
+            "final_answer": "El reporte resume los resultados disponibles.",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "research_findings": {"tool_results": []},
+        },
+        {
+            "final_answer": "El archivo contiene la clasificación solicitada.",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "research_findings": {
+                "tool_results": [{
+                    "tool": "segment_ranking",
+                    "arguments": {},
+                    "result": [{
+                        "product": "A",
+                        "metrics": {"delinquency_rate_amount": 0.1},
+                    }],
+                }]
+            },
+        },
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, side_effect=results) as query,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Prepara un reporte PDF").run()
+        assert not app.exception
+        first_download = download.call_args.kwargs
+        assert first_download["mime"] == "application/pdf"
+        assert first_download["data"].startswith(b"%PDF-")
+
+        app.chat_input[0].set_value("Ahora prepara un CSV").run()
+        assert not app.exception
+        payload = _request_payload(query.await_args_list[-1])
+        assert payload["historial_previo"] == [
+            {"role": "user", "content": "Prepara un reporte PDF"},
+            {"role": "assistant", "content": "El reporte resume los resultados disponibles."},
+        ]
+        downloads = [call.kwargs for call in download.call_args_list]
+        assert {item["mime"] for item in downloads} == {"application/pdf", "text/csv"}
+        csv_download = next(item for item in downloads if item["mime"] == "text/csv")
+        assert csv_download["data"].startswith(b"\xef\xbb\xbf")
+        assert b"product,metrics.delinquency_rate_amount" in csv_download["data"]
+
+
+def test_agent_keeps_clarification_context_before_creating_a_requested_report():
+    results = [
+        {
+            "final_answer": "¿Qué periodo debo incluir en el reporte?",
+            "needs_clarification": True,
+            "research_findings": {
+                "tool_results": [{
+                    "tool": "portfolio_kpis",
+                    "arguments": {},
+                    "result": {"metrics": {"delinquency_rate_amount": 0.1}},
+                }]
+            },
+        },
+        {
+            "final_answer": "El reporte compara las dos cosechas.",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "research_findings": {"tool_results": []},
+        },
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, side_effect=results) as query,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Prepara un reporte PDF").run()
+        assert not app.exception
+        assert not download.call_args_list
+
+        app.chat_input[0].set_value("Incluye 202401 y 202402").run()
+        assert not app.exception
+        payload = _request_payload(query.await_args_list[-1])
+        assert payload["historial_previo"] == [
+            {"role": "user", "content": "Prepara un reporte PDF"},
+            {"role": "assistant", "content": "¿Qué periodo debo incluir en el reporte?"},
+        ]
+        pdf = download.call_args.kwargs["data"]
+        pdf_text = "\n".join(
+            page.extract_text() for page in PdfReader(BytesIO(pdf)).pages
+        )
+        assert "Prepara un reporte PDF" in pdf_text
+        assert "Incluye 202401 y 202402" in pdf_text
+
+
+def test_follow_up_artifact_request_overrides_the_pending_format():
+    results = [
+        {
+            "final_answer": "¿Qué formato prefieres para el resultado?",
+            "needs_clarification": True,
+            "research_findings": {"tool_results": []},
+        },
+        {
+            "final_answer": "La comparación está lista.",
+            "artifact_type": None,
+            "needs_clarification": False,
+            "research_findings": {"tool_results": []},
+        },
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(
+            QueryService, "query", new_callable=AsyncMock, side_effect=results
+        ) as query,
+        patch.object(
+            QueryService, "create_presentation", new_callable=AsyncMock
+        ) as create_presentation,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value(
+            "Crea una presentación PowerPoint de cuatro diapositivas"
+        ).run()
+        assert not app.exception
+        assert not download.call_args_list
+        assert not app.success
+
+        app.chat_input[0].set_value("Genera un PDF con esos resultados").run()
+        assert not app.exception
+        assert query.await_count == 2
+        assert create_presentation.await_count == 0
+        assert len(download.call_args_list) == 1
+        assert download.call_args.kwargs["mime"] == "application/pdf"
+        assert download.call_args.kwargs["file_name"].endswith(".pdf")
+        pdf_text = "\n".join(
+            page.extract_text()
+            for page in PdfReader(BytesIO(download.call_args.kwargs["data"])).pages
+        )
+        assert "Genera un PDF con esos resultados" in pdf_text
+        assert "presentación PowerPoint" not in pdf_text
+        assert any(
+            "archivo solicitado está listo" in item.value.casefold()
+            for item in app.success
+        )
+
+
+def test_uploaded_file_is_sent_only_after_explicit_consent_and_cleared_with_chat():
+    file_bytes = b"month,revenue\nJan,10\nFeb,20\n"
+    digest = hashlib.sha256(file_bytes).hexdigest()
+    result = {
+        "final_answer": "El ingreso aumentó.",
+        "research_findings": {"tool_results": []},
+    }
+    chart_result = {
+        "final_answer": "El ingreso aumenta de enero a febrero.",
+        "artifact_type": "xlsx",
+        "chart_spec": {
+            "kind": "line",
+            "x": "month",
+            "y": "revenue",
+            "series": None,
+        },
+        "research_findings": {"tool_results": []},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(
+            QueryService, "query", new_callable=AsyncMock, side_effect=[result, chart_result]
+        ) as query,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.file_uploader(key="chat_files_0").upload(
+            "revenue.csv", file_bytes, "text/csv"
+        ).run()
+        consent_key = f"file_consent_0_{digest}"
+        assert app.checkbox(key=consent_key).value is False
+
+        app.chat_input[0].set_value("Resume el archivo").run()
+        unauthorised_request = _request_payload(query.await_args_list[-1])
+        assert unauthorised_request["archivos_adjuntos_autorizados"] == []
+
+        app.checkbox(key=consent_key).check().run()
+        app.chat_input[0].set_value("¿Qué tendencia muestra?").run()
+        authorised_request = _request_payload(query.await_args_list[-1])
+        assert len(authorised_request["archivos_adjuntos_autorizados"]) == 1
+        assert '"revenue"' in authorised_request["archivos_adjuntos_autorizados"][0]["contenido"]
+        assert authorised_request["historial_previo"] == []
+        assert authorised_request["historial_anterior_omitido"] is True
+        assert "context_notice" not in app.session_state["obsagent_messages"][-1]
+        assert any(
+            "Para evitar mezclar datos" in item.value for item in app.info
+        )
+        xlsx = download.call_args.kwargs
+        workbook = load_workbook(BytesIO(xlsx["data"]))
+        assert xlsx["mime"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        assert workbook["Datos"]["B2"].value == "10"
+        assert len(workbook["Gráfica"]._charts) == 1
+        workbook.close()
+
+        app.button(key="clear_conversation").click().run()
+        assert app.session_state["obsagent_messages"] == []
+        assert app.session_state["obsagent_messages_pending_requests"] == {}
+        app.run()
+        assert app.file_uploader(key="chat_files_1").value == []
+        assert not any(key.startswith("file_consent_") for key in app.session_state)
+
+
+def test_dashboard_chat_uses_current_view_and_resets_follow_up_context_on_filter_change():
+    rows = [
+        {
+            "vintage": 202401, "mob": 0,
+            "measures": {"accounts": 10, "enrolled_amount": 100, "net_chargeoff_amount": 10},
+            "metrics": {"delinquency_rate_amount": None, "net_chargeoff_rate": 0.1}, "row_count": 1,
+        },
+        {
+            "vintage": 202402, "mob": 1,
+            "measures": {"accounts": 20, "enrolled_amount": 100, "net_chargeoff_amount": 20},
+            "metrics": {"delinquency_rate_amount": None, "net_chargeoff_rate": 0.2}, "row_count": 1,
+        },
+    ]
+    result = {
+        "final_answer": "Respuesta del panel.",
+        "research_findings": {"tool_results": []},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(
+            QueryService, "get_dashboard_snapshot", new_callable=AsyncMock,
+            return_value={
+                "cohorts": rows,
+                "dimensions": {"product": ["A"], "channel": ["Web"], "strategy": ["S"]},
+            },
+        ),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result) as query,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_dashboard").click().run()
+        headings = [item.value for item in app.markdown]
+        assert headings.index("#### Evolución por mes en libros") < headings.index(
+            "#### Pregúntale a ObsAgent sobre esta vista"
+        )
+        assert headings.index("#### Comparar cosechas") < headings.index(
+            "#### Pregúntale a ObsAgent sobre esta vista"
+        )
+        assert headings.index("#### Clasificación de cosechas") < headings.index(
+            "#### Pregúntale a ObsAgent sobre esta vista"
+        )
+        assert all("Alertas de cartera por segmento" not in heading for heading in headings)
+        assert all(widget.key != "dashboard_alerts_enabled" for widget in app.checkbox)
+        assert app.file_uploader[0].label == "Adjunta archivos para analizar y contextualizar"
+        app.selectbox(key="dashboard_metric").select("net_chargeoff_rate").run()
+        app.selectbox(key="dashboard_vintage").select(202401).run()
+        app.selectbox(key="dashboard_mob").select(0).run()
+        app.chat_input(key="dashboard_chat_input").set_value("Explica esta vista").run()
+        assert not app.exception
+        payload = _request_payload(query.await_args_list[-1])
+        context = payload["contexto_del_panel"]
+        assert context["resumen"]["cosecha"] == 202401
+        assert context["resumen"]["mes_en_libros"] == 0
+        assert context["resumen"]["valor"] == 0.1
+        assert context["clasificacion"]["resultados"][0]["cosecha"] == 202401
+        assert "sin aplicar los filtros seleccionados" in context["clasificacion"]["alcance"]
+        assert payload["pregunta_actual"] == "Explica esta vista"
+        app.chat_input(key="dashboard_chat_input").set_value("¿Y antes?").run()
+        payload = _request_payload(query.await_args_list[-1])
+        assert payload["historial_previo"] == [
+            {"role": "user", "content": "Explica esta vista"},
+            {"role": "assistant", "content": "Respuesta del panel."},
+        ]
+        app.selectbox(key="dashboard_mob").select(None).run()
+        app.chat_input(key="dashboard_chat_input").set_value("¿Qué veo ahora?").run()
+        payload = _request_payload(query.await_args_list[-1])
+        context = payload["contexto_del_panel"]
+        assert context["resumen"]["mes_en_libros"] is None
+        assert payload["historial_previo"] == []
+        assert payload["historial_anterior_omitido"] is True
+        assert len(app.session_state["dashboard_messages"]) == 6
+        assert not app.exception
+        app.button(key="dashboard_fraud_detection").click().run()
+        assert app.session_state["obsagent_tabs"] == "Detección de fraude"
+        assert any("conjunto de entrenamiento requerido" in warning.value for warning in app.warning)
+
+
+def test_guide_status_uses_concise_available_label():
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_capabilities").click().run()
+        captions = [item.value for item in app.caption]
+        assert any("guía disponible" in value for value in captions)
+        assert all("Obtener datos del almacenamiento" not in value for value in captions)
+        assert all("ejecución no garantizada" not in value for value in captions)
+
+
+def test_chat_does_not_render_numeric_source_details():
+    result = {
+        "final_answer": "La tasa es 10.00% y hay 999 cuentas.",
+        "research_findings": {"tool_results": [{
+            "tool": "portfolio_kpis", "arguments": {},
+            "result": {"metrics": {"delinquency_rate_amount": 0.1}, "measures": {"accounts": 20}},
+        }]},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+    ):
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "streamlit_app.py"), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Dame la tasa y cuentas").run()
+        assert not app.exception
+        assert all("sin coincidencia identificada" not in warning.value for warning in app.warning)
+        assert all(item.label != "Posibles fuentes de las cifras" for item in app.expander)
+        assert "trace" not in app.session_state["obsagent_messages"][-1]
+        app.run()
+        assert all("sin coincidencia identificada" not in warning.value for warning in app.warning)
+
+
+def test_navigation_tabs_and_home_shortcuts_follow_requested_order():
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        assert not app.exception
+        assert [tab.label for tab in app.tabs] == [
+            "Inicio",
+            "Cómo funciona",
+            "Conversar con ObsAgent",
+            "Panel de cartera",
+            "Detección de fraude",
+        ]
+        shortcuts = (
+            ("home_capabilities", "Cómo funciona"),
+            ("home_chat", "Conversar con ObsAgent"),
+            ("home_dashboard", "Panel de cartera"),
+            ("home_fraud", "Detección de fraude"),
+        )
+        shortcut_keys = {key for key, _ in shortcuts}
+        assert [
+            button.key for button in app.button if button.key in shortcut_keys
+        ] == [key for key, _ in shortcuts]
+        for key, tab_name in shortcuts:
+            app.button(key=key).click().run()
+            assert app.session_state["obsagent_tabs"] == tab_name
+
+
+def test_dashboard_segments_comparison_and_population_warning():
+    st.cache_data.clear()
+    all_rows = [
+        {"vintage": 202401, "mob": 0, "metrics": {"delinquency_rate_amount": 0.1},
+         "measures": {"accounts": 5, "enrolled_amount": 100, "over30_amount": 10}, "row_count": 1},
+        {"vintage": 202401, "mob": 2, "metrics": {"delinquency_rate_amount": 0.15},
+         "measures": {"accounts": 6, "enrolled_amount": 100, "over30_amount": 15}, "row_count": 1},
+        {"vintage": 202402, "mob": 2, "metrics": {"delinquency_rate_amount": 0.25},
+         "measures": {"accounts": 7, "enrolled_amount": 100, "over30_amount": 25}, "row_count": 1},
+    ]
+    result = {"final_answer": "Respuesta.", "research_findings": {"tool_results": []}}
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(
+            QueryService, "get_dashboard_snapshot", new_callable=AsyncMock,
+            return_value={
+                "cohorts": all_rows,
+                "dimensions": {"product": ["A"], "channel": ["Web"], "strategy": ["S"]},
+            },
+        ) as snapshot,
+        patch.object(
+            QueryService, "get_dashboard_cohorts", new_callable=AsyncMock,
+            return_value=all_rows,
+        ) as cohorts,
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result) as query,
+        patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_dashboard").click().run()
+        assert not app.exception
+        dashboard_questions = next(
+            pill for pill in app.pills
+            if pill.key.startswith("dashboard_suggested_questions_")
+        )
+        assert len(dashboard_questions.options) == 5
+        assert all(app.selectbox(key=f"dashboard_segment_{name}").value is None
+                   for name in ("product", "channel", "strategy"))
+        assert not any(box.key == "dashboard_segments_enabled" for box in app.checkbox)
+        snapshot.assert_awaited_once_with()
+        cohorts.assert_not_awaited()
+        app.selectbox(key="dashboard_segment_product").select("A").run()
+        assert cohorts.await_args_list[-1].args == ({"product": "A"},)
+        app.multiselect(key="dashboard_comparison_vintages").set_value([202401, 202402]).run()
+        assert not app.exception
+        comparison = next(call.args[0] for call in reversed(dataframes.call_args_list)
+                          if call.kwargs.get("alt") == "Comparación de cosechas en el mismo mes en libros")
+        assert comparison[1]["Diferencia respecto a referencia (puntos porcentuales)"] == "+10.00"
+        assert app.selectbox(key="dashboard_comparison_mob").value == 2
+        app.selectbox(key="dashboard_mob").select(2).run()
+        app.checkbox(key="dashboard_minimum_enabled").check().run()
+        app.number_input(key="dashboard_minimum").set_value(20).run()
+        assert any("por debajo del mínimo" in warning.value for warning in app.warning)
+        assert any("meses intermedios faltantes" in warning.value for warning in app.warning)
+        app.chat_input(key="dashboard_chat_input").set_value("Explica la comparación").run()
+        payload = _request_payload(query.await_args_list[-1])
+        context = payload["contexto_del_panel"]
+        assert context["segmentos"] == {"product": "A"}
+        assert context["comparacion"]
+        assert context["calidad"]["minimo_de_cuentas"] == 20
+        assert context["calidad"]["total_cosechas_bajo_minimo"] == 2
+        assert not app.exception
+        app.selectbox(key="dashboard_segment_product").select(None).run()
+        assert app.selectbox(key="dashboard_segment_product").value is None
+        assert not app.exception
+    st.cache_data.clear()
+
+
+def test_vintage_comparison_requires_common_mob():
+    rows = [
+        {"vintage": 202401, "mob": 0, "metrics": {"delinquency_rate_amount": 0.1},
+         "measures": {"accounts": 5, "enrolled_amount": 100, "over30_amount": 10}, "row_count": 1},
+        {"vintage": 202402, "mob": 2, "metrics": {"delinquency_rate_amount": 0.25},
+         "measures": {"accounts": 7, "enrolled_amount": 100, "over30_amount": 25}, "row_count": 1},
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(
+            QueryService, "get_dashboard_snapshot", new_callable=AsyncMock,
+            return_value={
+                "cohorts": rows,
+                "dimensions": {"product": ["A"], "channel": ["Web"], "strategy": ["S"]},
+            },
+        ),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_dashboard").click().run()
+        app.multiselect(key="dashboard_comparison_vintages").set_value([202401, 202402]).run()
+        assert not app.exception
+        assert any("no tienen meses en libros en común" in warning.value for warning in app.warning)
+
+
+def test_guide_only_response_is_not_presented_as_portfolio_evidence():
+    result = {
+        "final_answer": "Se consultó la guía.",
+        "research_findings": {
+            "tool_results": [{
+                "tool": "consultar_skill",
+                "arguments": {"nombre": "Compare_Periods"},
+                "result": {"status": "guide_only"},
+            }]
+        },
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Compara periodos").run()
+        assert not app.exception
+        assert any("no se obtuvieron datos de cartera" in item.value for item in app.info)
+
+
+def test_requested_pdf_failure_is_visible_without_an_unrequested_fallback():
+    result = {
+        "final_answer": "Se requiere revisión.",
+        "artifact_type": "pdf",
+        "research_findings": {
+            "tool_results": [{
+                "tool": "validar_csv_local",
+                "arguments": {},
+                "result": {"status": "checks_completed"},
+            }]
+        },
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch(
+            "multi_agent_framework.pdf_report.build_pdf_report",
+            side_effect=ValueError("PDF inválido"),
+        ),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Valida los datos").run()
+        assert not app.exception
+        assert any("PDF inválido" in error.value for error in app.error)
+        assert not download.call_args_list
+
+
+def test_agent_can_create_and_download_powerpoint_from_chat():
+    result = {
+        "final_answer": "La tasa reportada es 10%.",
+        "artifact_type": None,
+        "needs_clarification": False,
+        "research_findings": {"tool_results": []},
+    }
+    plan = {
+        "title": "Resumen de cartera",
+        "slides": [
+            {"title": "Resultado", "bullets": ["La tasa reportada es 10%."]},
+            {"title": "Alcance", "bullets": ["El resultado corresponde a la vista consultada."]},
+        ],
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(
+            QueryService, "create_presentation", new_callable=AsyncMock, return_value=plan
+        ) as create_presentation,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        question = "Crea una presentación PowerPoint de la tasa"
+        app.chat_input[0].set_value(question).run()
+        assert not app.exception
+        assert not any(button.key.startswith("create_presentation") for button in app.button)
+        create_presentation.assert_awaited_once_with(question, result["final_answer"])
+        presentation_download = next(
+            call.kwargs for call in download.call_args_list
+            if call.kwargs["file_name"].endswith(".pptx")
+        )
+        presentation = Presentation(BytesIO(presentation_download["data"]))
+        assert len(presentation.slides) > 0
+
+
+def test_chat_does_not_render_tool_arguments_or_results():
+    result = {
+        "final_answer": "Resultado.",
+        "research_findings": {
+            "tool_results": [{
+                "tool": "segment_ranking",
+                "arguments": {
+                    "group_by": "product",
+                    "metric": "delinquency_rate_amount",
+                    "filters": {"channel": "Branch"},
+                },
+                "result": [{"product": "Affinity", "metrics": {"delinquency_rate_amount": 0.1}}],
+            }]
+        },
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(st, "json", wraps=st.json) as render_json,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Clasifica productos").run()
+        assert not app.exception
+        render_json.assert_not_called()
+        assert all(item.label != "Cómo se obtuvo esta respuesta" for item in app.expander)
+        assert "trace" not in app.session_state["obsagent_messages"][-1]
+
+
+def test_missing_dictionary_warning_is_visible_in_chat():
+    result = {
+        "final_answer": "Respuesta sin diccionario.",
+        "research_findings": {
+            "tool_results": [],
+            "dictionary_warning": "No se pudo leer el diccionario de variables.",
+        },
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Hola").run()
+        assert not app.exception
+        assert any("diccionario de variables" in warning.value for warning in app.warning)
+
+
+def test_comparison_chart_and_spanish_response_are_shown_and_survive_rerun():
+    answer = (
+        "Cosecha 202401 (baseline): 9.58%. Cosecha 202402 (comparison): 9.41%. "
+        "Monto inscrito (enrolled_amount). Herramienta `vintage_comparison`; "
+        "diferencia `metric_delta`. Producto (Affinity), mes (MOB)."
+    )
+    result = {
+        "final_answer": answer,
+        "research_findings": {
+            "tool_results": [{
+                "tool": "vintage_comparison",
+                "arguments": {"baseline_vintage": 202401, "comparison_vintage": 202402, "mob": 6},
+                "result": {
+                    "baseline_vintage": 202401,
+                    "comparison_vintage": 202402,
+                    "baseline": {"metrics": {"delinquency_rate_amount": 0.0958}},
+                    "comparison": {"metrics": {"delinquency_rate_amount": 0.0941}},
+                    "metric_delta": {"delinquency_rate_amount": -0.0017},
+                },
+            }]
+        },
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(st, "bar_chart", wraps=st.bar_chart) as bar_chart,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Compara morosidad de dos cosechas y genera una gráfica").run()
+        assert not app.exception
+        shown = app.session_state["obsagent_messages"][-1]["content"]
+        assert "(referencia)" in shown and "(comparación)" in shown
+        assert all(name not in shown for name in (
+            "baseline", "comparison", "enrolled_amount", "vintage_comparison", "metric_delta"
+        ))
+        assert "9.58%" in shown and "9.41%" in shown and "(Affinity)" in shown and "(MOB)" in shown
+        assert bar_chart.call_args.args[0] == [
+            {"Cosecha": "202401", "Tasa de morosidad (monto)": 9.58},
+            {"Cosecha": "202402", "Tasa de morosidad (monto)": 9.41},
+        ]
+        app.run()
+        assert not app.exception
+        assert bar_chart.call_count == 2
+        assert any("Gráfica generada" in caption.value for caption in app.caption)
+
+
+def test_invalid_optional_chart_spec_does_not_block_pptx_with_available_data_chart():
+    result = {
+        "final_answer": "La tasa disminuyó de 9.58% a 9.41% en MOB 6.",
+        "artifact_type": None,
+        "needs_clarification": False,
+        "chart_spec": {"kind": "scatter", "x": "Cosecha", "y": "Tasa"},
+        "research_findings": {
+            "tool_results": [{
+                "tool": "vintage_comparison",
+                "arguments": {
+                    "baseline_vintage": 202401,
+                    "comparison_vintage": 202402,
+                    "mob": 6,
+                },
+                "result": {
+                    "baseline_vintage": 202401,
+                    "comparison_vintage": 202402,
+                    "baseline": {"metrics": {"delinquency_rate_amount": 0.0958}},
+                    "comparison": {"metrics": {"delinquency_rate_amount": 0.0941}},
+                    "metric_delta": {"delinquency_rate_amount": -0.0017},
+                },
+            }]
+        },
+    }
+    plan = {
+        "title": "Morosidad por cosecha",
+        "slides": [
+            {"title": "Resultados", "bullets": ["La tasa disminuyó de 9.58% a 9.41%."]},
+            {"title": "Alcance", "bullets": ["Cosechas 202401 y 202402; MOB 6."]},
+        ],
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(
+            QueryService, "create_presentation", new_callable=AsyncMock, return_value=plan
+        ),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value(
+            "Compara la tasa de morosidad por monto de las cosechas 202401 y "
+            "202402 en MOB 6 y crea una presentación PowerPoint de cuatro "
+            "diapositivas con la gráfica disponible."
+        ).run()
+
+        assert not app.exception
+        presentation_download = next(
+            call.kwargs for call in download.call_args_list
+            if call.kwargs["file_name"].endswith(".pptx")
+        )
+        presentation = Presentation(BytesIO(presentation_download["data"]))
+        assert len(presentation.slides) == 4
+        assert sum(
+            shape.has_chart
+            for slide in presentation.slides
+            for shape in slide.shapes
+        ) == 1
+
+
+def test_explicit_pptx_request_overrides_export_refusal_when_results_are_available():
+    answer = (
+        "La investigación confirma la comparación: la tasa por monto bajó "
+        "de 9.58% a 9.41%.\n\n"
+        "Sin embargo, no se ha descargado ni generado ningún archivo adjunto "
+        "(PPTX) y las herramientas disponibles no permiten crear un archivo "
+        "PowerPoint localmente.\n\n"
+        "Por lo tanto, no puedo cumplir con la solicitud de entregar un PPTX. "
+        "La evidencia es suficiente para describir los hallazgos, pero "
+        "incompleta para generar el artefacto de presentación.\n\n"
+        "¿Deseas que prepare el archivo en formato CSV o PDF?\n\n"
+        "No es necesario invocar herramientas externas; simplemente accede a "
+        "la opción de generar reportes locales en la interfaz, selecciona el "
+        "formato PDF y confirma la exportación con los datos analizados.\n\n"
+        "El archivo se descargará automáticamente desde la aplicación.\n\n"
+        "Los datos para las diapositivas están disponibles en el resumen anterior. "
+        "Para obtener el archivo final, debes utilizar Publish_Report y seleccionar "
+        "el formato PowerPoint."
+    )
+    result = {
+        "final_answer": answer,
+        "artifact_type": None,
+        "needs_clarification": True,
+        "chart_spec": None,
+        "research_findings": {
+            "tool_results": [{
+                "tool": "vintage_comparison",
+                "arguments": {
+                    "baseline_vintage": 202401,
+                    "comparison_vintage": 202402,
+                    "mob": 6,
+                },
+                "result": {
+                    "baseline_vintage": 202401,
+                    "comparison_vintage": 202402,
+                    "baseline": {"metrics": {"delinquency_rate_amount": 0.0958}},
+                    "comparison": {"metrics": {"delinquency_rate_amount": 0.0941}},
+                    "metric_delta": {"delinquency_rate_amount": -0.0017},
+                },
+            }]
+        },
+    }
+    plan = {
+        "title": "Morosidad por cosecha",
+        "slides": [
+            {"title": "Resultados", "bullets": ["La tasa bajó de 9.58% a 9.41%."]},
+            {"title": "Alcance", "bullets": ["Cosechas 202401 y 202402; MOB 6."]},
+        ],
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(
+            QueryService, "create_presentation", new_callable=AsyncMock, return_value=plan
+        ) as create_presentation,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value(
+            "Compara la tasa de morosidad por monto de las cosechas 202401 y "
+            "202402 en MOB 6 y crea una presentación PowerPoint de cuatro "
+            "diapositivas con los resultados. Incluye el alcance de los filtros "
+            "y una gráfica disponible."
+        ).run()
+
+        assert not app.exception
+        presentation_download = next(
+            call.kwargs for call in download.call_args_list
+            if call.kwargs["file_name"].endswith(".pptx")
+        )
+        presentation = Presentation(BytesIO(presentation_download["data"]))
+        assert len(presentation.slides) == 4
+        assert sum(
+            shape.has_chart
+            for slide in presentation.slides
+            for shape in slide.shapes
+        ) == 1
+        rendered_answer = app.session_state["obsagent_messages"][-1]["content"].casefold()
+        assert "9.58%" in rendered_answer and "9.41%" in rendered_answer
+        assert "no puedo cumplir" not in rendered_answer
+        assert "herramientas disponibles" not in rendered_answer
+        assert "deseas" not in rendered_answer
+        assert "publish_report" not in rendered_answer
+        assert "formato pdf" not in rendered_answer
+        assert "automáticamente" not in rendered_answer
+        assert "resumen anterior" not in rendered_answer
+        create_presentation.assert_awaited_once()
+        assert "no puedo cumplir" not in create_presentation.await_args.args[1].casefold()
+        assert any("archivo solicitado está listo" in item.value.casefold() for item in app.success)
+
+
+def test_fraud_view_uses_real_detector_and_reports_missing_training_data():
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.run()
+        assert not app.exception
+        assert any(item.value == "Detección de fraude con C4.5" for item in app.subheader)
+        assert any("conjunto de entrenamiento requerido" in warning.value for warning in app.warning)
+        assert not any("datos inventados" in item.value.lower() for item in app.markdown)
+        app.session_state["fraud_detection_result"] = {
+            "aviso": "Las predicciones son señales.",
+            "interpretation": "El clasificador no confirma fraude.",
+            "resultados": [],
+        }
+        app.run()
+        assert any(
+            item.value == "El clasificador no confirma fraude."
+            for item in app.info
+        )
+        fraud_questions = next(
+            pill for pill in app.pills
+            if pill.key.startswith("fraud_suggested_questions_")
+        )
+        assert len(fraud_questions.options) == 5
+        app.session_state["obsagent_tabs"] = "Conversar con ObsAgent"
+        app.run()
+        assert not app.exception
+        assert app.session_state["obsagent_messages"] == []
+
+
+def test_fraud_chat_offers_five_contextual_questions_after_classification():
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.session_state["fraud_detection_result"] = {
+            "aviso": "Las clasificaciones son señales del modelo.",
+            "interpretation": "Revisa las transacciones marcadas.",
+            "resultados": [],
+        }
+        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.run()
+
+        fraud_questions = next(
+            pill for pill in app.pills
+            if pill.key.startswith("fraud_suggested_questions_")
+        )
+        assert len(fraud_questions.options) == 5
+
+
+def test_fraud_tool_result_in_general_chat_keeps_model_warning():
+    result = {
+        "final_answer": "El modelo clasificó la transacción como sospechosa.",
+        "research_findings": {"tool_results": [{
+            "tool": "detectar_fraude",
+            "arguments": {"transactions": [{"V1": 1.0}]},
+            "result": {"tipo": "deteccion_fraude_c45"},
+        }]},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Analiza esta transacción").run()
+        assert not app.exception
+        assert "no confirman fraude" in app.session_state["obsagent_messages"][-1]["content"]
+
+
+if __name__ == "__main__":
+    test_chat_does_not_render_numeric_source_details()
+    test_dashboard_uses_available_filters_and_reuses_cohort_data()
+    test_chat_navigation_summarizes_tool_errors_without_details()
+    test_agent_generates_only_requested_pdf_and_csv_and_keeps_follow_up_history()
+    test_agent_keeps_clarification_context_before_creating_a_requested_report()
+    test_uploaded_file_is_sent_only_after_explicit_consent_and_cleared_with_chat()
+    test_dashboard_chat_uses_current_view_and_resets_follow_up_context_on_filter_change()
+    test_guide_status_uses_concise_available_label()
+    test_navigation_tabs_and_home_shortcuts_follow_requested_order()
+    test_dashboard_segments_comparison_and_population_warning()
+    test_vintage_comparison_requires_common_mob()
+    test_guide_only_response_is_not_presented_as_portfolio_evidence()
+    test_requested_pdf_failure_is_visible_without_an_unrequested_fallback()
+    test_chat_does_not_render_tool_arguments_or_results()
+    test_missing_dictionary_warning_is_visible_in_chat()
+    test_comparison_chart_and_spanish_response_are_shown_and_survive_rerun()
+    test_fraud_view_uses_real_detector_and_reports_missing_training_data()
+    test_fraud_tool_result_in_general_chat_keeps_model_warning()
+    print("Streamlit workspace test passed.")

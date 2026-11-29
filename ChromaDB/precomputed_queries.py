@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import defaultdict
+from collections.abc import Mapping
 from typing import Any, Iterable
 
 import chromadb
@@ -86,7 +88,7 @@ def _empty_totals() -> dict[str, float]:
     return {measure: 0.0 for measure in MEASURES}
 
 
-def _add_row(totals: dict[str, float], row: dict[str, Any]) -> None:
+def _add_row(totals: dict[str, float], row: Mapping[str, Any]) -> None:
     for measure in MEASURES:
         totals[measure] += float(row.get(measure, 0) or 0)
 
@@ -155,6 +157,8 @@ def _where(filters: dict[str, Any] | None) -> dict[str, Any] | None:
             if not isinstance(value, str):
                 raise ValueError(f"{name} requires a string value")
             clauses.append({name: value})
+        elif isinstance(value, str) and value.isascii() and value.isdecimal():
+            clauses.append({name: int(value)})
         elif isinstance(value, int):
             clauses.append({name: value})
         elif isinstance(value, dict):
@@ -173,22 +177,34 @@ def _where(filters: dict[str, Any] | None) -> dict[str, Any] | None:
 def _rows(
     aggregates: chromadb.Collection,
     filters: dict[str, Any] | None = None,
-    batch_size: int = 500,
-) -> list[dict[str, Any]]:
-    """Retrieve matching aggregate records in bounded batches."""
+) -> list[Mapping[str, Any]]:
+    """Retrieve aggregate metadata without offset-scanning unfiltered pages."""
     where = _where(filters)
-    rows: list[dict[str, Any]] = []
+    if where is None:
+        count = aggregates.count()
+        if not count:
+            return []
+        ids = aggregates.get(limit=count, include=[])["ids"]
+        rows: list[Mapping[str, Any]] = []
+        for id_batch in _chunks(ids, 900):
+            result = aggregates.get(ids=id_batch, include=["metadatas"])
+            rows.extend(result.get("metadatas") or [])
+        return rows
+
+    batch_size = 5_000
     offset = 0
+    rows: list[Mapping[str, Any]] = []
 
     while True:
         result = aggregates.get(
             where=where,
+            include=["metadatas"],
             limit=batch_size,
             offset=offset,
-            include=["metadatas"],
         )
 
         batch = result.get("metadatas") or []
+
         if not batch:
             break
 
@@ -222,7 +238,7 @@ def _metrics(totals: dict[str, float]) -> dict[str, float | None]:
     }
 
 
-def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _summarize(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     totals = _empty_totals()
     for row in rows:
         _add_row(totals, row)
@@ -245,7 +261,7 @@ def kpis_by_dimension(
     """Compare KPIs by one allowlisted dimension."""
     if group_by not in DIMENSIONS:
         raise ValueError(f"Unsupported grouping dimension: {group_by}")
-    groups: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    groups: dict[Any, list[Mapping[str, Any]]] = defaultdict(list)
     for row in _rows(aggregates, filters):
         groups[row[group_by]].append(row)
     return [{group_by: value, **_summarize(rows)} for value, rows in groups.items()]
@@ -256,14 +272,59 @@ def cohort_curve(
     filters: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Return KPI rows ordered by vintage and MOB for cohort charts."""
+    return _cohort_curve_from_rows(_rows(aggregates, filters))
+
+
+def _cohort_curve_from_rows(
+    rows: list[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     # Keep MOB visible by querying the aggregate records at the requested grain.
-    grouped: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
-    for row in _rows(aggregates, filters):
+    grouped: dict[tuple[Any, Any], list[Mapping[str, Any]]] = defaultdict(list)
+    for row in rows:
         grouped[(row["vintage"], row["mob"])].append(row)
     return [
         {"vintage": vintage, "mob": mob, **_summarize(group)}
         for (vintage, mob), group in sorted(grouped.items())
     ]
+
+
+def dashboard_dimension_values(aggregates: chromadb.Collection) -> dict[str, list[str]]:
+    """Return available segment values from the same aggregates as the dashboard."""
+    return _dashboard_dimension_values_from_rows(_rows(aggregates))
+
+
+def _dashboard_dimension_values_from_rows(
+    rows: list[Mapping[str, Any]],
+) -> dict[str, list[str]]:
+    names = ("product", "channel", "strategy")
+    values: dict[str, set[str]] = {name: set() for name in names}
+    for row in rows:
+        for name in names:
+            value = row.get(name)
+            if isinstance(value, str) and value:
+                values[name].add(value)
+    return {name: sorted(options) for name, options in values.items()}
+
+
+def dashboard_snapshot(aggregates: chromadb.Collection) -> dict[str, Any]:
+    """Load the dashboard's initial cohort and segment data with one collection read."""
+    rows = _rows(aggregates)
+    return {
+        "cohorts": _cohort_curve_from_rows(rows),
+        "dimensions": _dashboard_dimension_values_from_rows(rows),
+    }
+
+
+def combine_cohort_summaries(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine cohort totals before calculating ratios."""
+    totals = _empty_totals()
+    for row in rows:
+        _add_row(totals, row["measures"])
+    return {
+        "measures": totals,
+        "metrics": _metrics(totals),
+        "row_count": sum(row["row_count"] for row in rows),
+    }
 
 
 def vintage_comparison(
@@ -325,6 +386,18 @@ def segment_ranking(
     )[:limit]
 
 
+def iqr_fences(values: list[float]) -> tuple[float, float, float, float]:
+    """Use the portfolio anomaly tool's quartile convention."""
+    if len(values) < 4:
+        raise ValueError("IQR requiere al menos cuatro observaciones.")
+    ordered = sorted(values)
+    midpoint = len(ordered) // 2
+    q1 = ordered[len(ordered[:midpoint]) // 2]
+    q3 = ordered[midpoint + len(ordered[midpoint:]) // 2]
+    spread = q3 - q1
+    return q1, q3, q1 - 1.5 * spread, q3 + 1.5 * spread
+
+
 def anomaly_candidates(
     aggregates: chromadb.Collection,
     group_by: str,
@@ -333,28 +406,83 @@ def anomaly_candidates(
     minimum_accounts: int = 0,
 ) -> list[dict[str, Any]]:
     """Flag IQR outliers over deterministic group KPI results."""
-    values = segment_ranking(
-        aggregates,
-        group_by,
-        metric,
-        filters,
-        limit=100,
-        descending=False,
-        minimum_accounts=minimum_accounts,
-    )
+    if metric not in DEFAULT_METRICS:
+        raise ValueError(f"Unsupported metric: {metric}")
+    values = [
+        row for row in kpis_by_dimension(aggregates, group_by, filters)
+        if row["measures"]["accounts"] >= minimum_accounts
+        and row["metrics"][metric] is not None
+        and math.isfinite(row["metrics"][metric])
+    ]
     if len(values) < 4:
         return []
-    ordered = sorted(row["metrics"][metric] for row in values)
-    midpoint = len(ordered) // 2
-    q1 = ordered[len(ordered[:midpoint]) // 2]
-    q3 = ordered[midpoint + len(ordered[midpoint:]) // 2]
-    spread = q3 - q1
-    lower, upper = q1 - 1.5 * spread, q3 + 1.5 * spread
+    q1, q3, lower, upper = iqr_fences([row["metrics"][metric] for row in values])
+    if q1 == q3:
+        return []
     return [
         {**row, "anomaly": "low" if row["metrics"][metric] < lower else "high"}
         for row in values
         if row["metrics"][metric] < lower or row["metrics"][metric] > upper
     ]
+
+
+def portfolio_alerts(
+    aggregates: chromadb.Collection,
+    group_by: str,
+    metric: str,
+    filters: dict[str, Any],
+    minimum_accounts: int,
+) -> dict[str, Any]:
+    """Compare eligible segments at one vintage and MOB using unrounded rates."""
+    definitions = {
+        "delinquency_rate_amount": ("over30_amount", "enrolled_amount"),
+        "delinquency_rate_accounts": ("over30_accounts", "enrolled_accounts"),
+    }
+    if group_by not in ("product", "channel", "strategy"):
+        raise ValueError("La dimensión de alerta debe ser producto, canal o estrategia.")
+    if metric not in definitions:
+        raise ValueError("La alerta solo admite tasas de morosidad.")
+    if group_by in filters or not isinstance(filters.get("vintage"), int) or not isinstance(filters.get("mob"), int):
+        raise ValueError("Selecciona una cosecha y un MOB, sin filtrar la dimensión comparada.")
+    if minimum_accounts < 1:
+        raise ValueError("Define un mínimo de cuentas mayor que cero.")
+    numerator, denominator = definitions[metric]
+    rows = kpis_by_dimension(aggregates, group_by, filters)
+    eligible = []
+    excluded = 0
+    for row in rows:
+        measures = row["measures"]
+        value = row["metrics"][metric]
+        if (not math.isfinite(measures["accounts"]) or measures["accounts"] < minimum_accounts
+                or measures[denominator] <= 0
+                or value is None or not math.isfinite(value)
+                or not math.isfinite(measures[numerator]) or not math.isfinite(measures[denominator])
+                or measures[numerator] < 0):
+            excluded += 1
+            continue
+        eligible.append(row)
+    result: dict[str, Any] = {
+        "group_by": group_by, "metric": metric, "filters": filters,
+        "minimum_accounts": minimum_accounts, "numerator": numerator,
+        "denominator": denominator, "peer_count": len(eligible),
+        "excluded_count": excluded, "candidates": [],
+        "status": "insufficient_peers", "q1": None, "q3": None,
+        "lower": None, "upper": None,
+    }
+    if len(eligible) < 4:
+        return result
+    q1, q3, lower, upper = iqr_fences([row["metrics"][metric] for row in eligible])
+    result.update(q1=q1, q3=q3, lower=lower, upper=upper)
+    if q1 == q3:
+        result["status"] = "zero_iqr"
+        return result
+    result["status"] = "evaluated"
+    result["candidates"] = [
+        {**row, "anomaly": "low" if row["metrics"][metric] < lower else "high"}
+        for row in eligible
+        if row["metrics"][metric] < lower or row["metrics"][metric] > upper
+    ]
+    return result
 
 
 def open_collections(

@@ -4,15 +4,50 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+from io import BytesIO
+from typing import Any
 
 import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
 
+from ChromaDB.precomputed_queries import combine_cohort_summaries
 from multi_agent_framework.agent_manager import DEFAULT_CHROMA_PATH
+from multi_agent_framework.artifact_intent import requested_artifact_type
+from multi_agent_framework.brand_assets import banamex_logo_png
+from multi_agent_framework.conversation_context import (
+    build_agent_request,
+    conversation_source_id,
+)
+from multi_agent_framework.csv_report import build_csv_report, rows_for_export
+from multi_agent_framework.pdf_report import build_pdf_report
+from multi_agent_framework.excel_report import build_chat_excel, build_dashboard_excel
+from multi_agent_framework.file_context import (
+    MAX_UPLOAD_FILES,
+    UploadedFileContext,
+    extract_uploaded_file,
+)
+from multi_agent_framework.fraud_detection import (
+    MAX_FRAUD_TRANSACTIONS,
+    TRAINING_DATA_PATH,
+    fraud_feature_names,
+)
+from multi_agent_framework.local_validation import validate_local_csv
+from multi_agent_framework.powerpoint_report import build_presentation
+from multi_agent_framework.display_labels import (
+    SKILL_LABELS,
+    TOOL_LABELS,
+    display_answer,
+    display_value,
+)
 from multi_agent_framework.query_service import KPIType, QueryService
-from multi_agent_framework.display_labels import display_answer
+from multi_agent_framework.response_charts import (
+    build_response_chart,
+    build_uploaded_file_chart,
+)
+from multi_agent_framework.skill_guides import available_skill_guides
 
 
 KPI_LABELS = {
@@ -38,12 +73,312 @@ def get_service(chroma_path: str) -> QueryService:
     return QueryService(chroma_path)
 
 
+@st.cache_data(ttl="5m", max_entries=4, show_spinner="Cargando datos de cartera...")
+def load_dashboard_snapshot(chroma_path: str) -> dict[str, Any]:
+    return asyncio.run(get_service(chroma_path).get_dashboard_snapshot())
+
+
+@st.cache_data(ttl="5m", max_entries=4, show_spinner="Cargando datos de cartera...")
+def load_dashboard_cohorts(
+    chroma_path: str, segment_filters: tuple[tuple[str, str], ...] = (),
+) -> list[dict[str, Any]]:
+    service = get_service(chroma_path)
+    if not segment_filters:
+        return asyncio.run(service.get_dashboard_cohorts())
+    return asyncio.run(service.get_dashboard_cohorts(dict(segment_filters)))
+
+
 def display_metric(value: float | int | None, metric: str) -> str:
     if value is None:
         return "No disponible"
     if metric in NON_PERCENTAGE_METRICS:
-        return f"${value:,.2f}"
+        return f"{value:,.2f}"
     return f"{value:.2%}"
+
+
+def render_response_chart(chart: dict[str, Any]) -> None:
+    st.caption("Gráfica generada a partir de los resultados de la consulta.")
+    if chart["kind"] == "line":
+        st.line_chart(
+            chart["data"],
+            x=chart["x"],
+            y=chart["y"],
+            color=chart["color"],
+            alt=chart["alt"],
+        )
+    else:
+        st.bar_chart(
+            chart["data"],
+            x=chart["x"],
+            y=chart["y"],
+            alt=chart["alt"],
+        )
+
+
+def render_research_notices(findings: dict[str, Any]) -> None:
+    if warning := findings.get("dictionary_warning"):
+        st.warning(warning)
+    calls = findings.get("tool_results", [])
+    if any(
+        isinstance(call.get("result"), dict) and "error" in call["result"]
+        for call in calls if isinstance(call, dict)
+    ):
+        st.warning("No se pudieron obtener todos los resultados; la respuesta podría estar incompleta.")
+    elif calls and all(
+        call.get("tool") in {"consultar_skill", "consultar_diccionario"}
+        for call in calls if isinstance(call, dict)
+    ):
+        st.info("La consulta usó guías o definiciones; no se obtuvieron datos de cartera.")
+
+
+ARTIFACT_DOWNLOADS = {
+    "pdf": ("Descargar reporte PDF", "obsagent-reporte.pdf", "application/pdf"),
+    "pptx": (
+        "Descargar presentación PPTX",
+        "obsagent-presentacion.pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    "xlsx": (
+        "Descargar archivo Excel",
+        "obsagent-datos.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    "csv": ("Descargar archivo CSV", "obsagent-datos.csv", "text/csv"),
+}
+
+SUGGESTED_QUESTIONS = {
+    "portfolio": (
+        "Resume los principales indicadores de cartera.",
+        "Compara la morosidad por monto de las cosechas 202401 y 202402 en MOB 6.",
+        "¿Qué productos tienen la mayor tasa de morosidad por monto?",
+        "¿Qué cosechas tienen la tasa de castigo neto más alta?",
+        "Prepara un reporte PDF con los indicadores principales de cartera.",
+    ),
+    "dashboard": (
+        "Resume el indicador y los filtros seleccionados en esta vista.",
+        "Explica la evolución disponible para el indicador seleccionado.",
+        "¿Qué cosecha tiene el valor más alto en esta vista?",
+        "Resume la clasificación por cosecha y explica su alcance.",
+        "¿Cuántas cuentas y qué valor muestra la selección actual?",
+    ),
+    "fraud": (
+        "Resume las clasificaciones y señales del análisis.",
+        "¿Qué transacciones se clasificaron como sospechosas o fraudulentas?",
+        "¿Qué factores explican las clasificaciones?",
+        "¿Qué transacciones conviene revisar primero según el resultado?",
+        "Explica las limitaciones del detector en este análisis.",
+    ),
+}
+
+
+def _clear_conversation(state_key: str, prefix: str) -> None:
+    st.session_state[state_key] = []
+    st.session_state[f"{state_key}_pending_requests"] = {}
+    version_key = f"{prefix}upload_version"
+    version = st.session_state.get(version_key, 0)
+    st.session_state[version_key] = version + 1
+    consent_prefix = f"{prefix}file_consent_"
+    for key in list(st.session_state):
+        if key.startswith(consent_prefix):
+            st.session_state.pop(key, None)
+
+
+def _render_file_uploads(prefix: str) -> list[UploadedFileContext]:
+    version_key = f"{prefix}upload_version"
+    version = st.session_state.setdefault(version_key, 0)
+    uploaded_files = st.file_uploader(
+        "Adjunta archivos para analizar y contextualizar",
+        type=["csv", "xlsx", "pdf", "txt"],
+        accept_multiple_files=True,
+        max_upload_size=10,
+        key=f"{prefix}chat_files_{version}",
+        help="Se admiten hasta 3 archivos de 10 MB cada uno.",
+    )
+    if not uploaded_files:
+        return []
+    if len(uploaded_files) > MAX_UPLOAD_FILES:
+        st.error(f"Adjunta como máximo {MAX_UPLOAD_FILES} archivos por consulta.")
+        return []
+
+    st.caption(
+        "Los archivos se procesan en memoria y no se guardan en la base de datos. "
+        "Al autorizar cada uno, su texto extraído se envía al endpoint de Ollama "
+        "configurado, que podría ser remoto."
+    )
+    authorized: list[UploadedFileContext] = []
+    for index, uploaded in enumerate(uploaded_files):
+        try:
+            context = extract_uploaded_file(uploaded.name, uploaded.getvalue())
+        except ValueError as error:
+            st.error(f"No se pudo analizar «{uploaded.name}»: {error}")
+            continue
+        if context.truncated:
+            st.warning(
+                f"El contenido de «{uploaded.name}» se recortó para ajustarse "
+                "al límite de contexto."
+            )
+        consent = st.checkbox(
+            f"Autorizo enviar «{uploaded.name}» al modelo configurado",
+            key=f"{prefix}file_consent_{index}_{context.digest}",
+        )
+        if consent:
+            authorized.append(context)
+        else:
+            st.caption(f"«{uploaded.name}» no se incluirá sin autorización.")
+    return authorized
+
+
+def _make_artifact(
+    service: QueryService,
+    artifact_type: str,
+    question: str,
+    answer: str,
+    chart: dict[str, Any] | None,
+    chart_spec: dict[str, Any] | None,
+    tool_results: list[dict[str, Any]],
+    files: list[UploadedFileContext],
+) -> dict[str, Any]:
+    if artifact_type == "pdf":
+        data = build_pdf_report(question, answer)
+    elif artifact_type == "pptx":
+        plan = asyncio.run(service.create_presentation(question, answer))
+        data = build_presentation(plan, chart)
+    elif artifact_type == "xlsx":
+        rows = (
+            rows_for_export([], files, chart)
+            if chart_spec is not None and files
+            else rows_for_export(tool_results, files, chart)
+        )
+        if chart_spec is not None and files and chart is None:
+            chart = build_uploaded_file_chart(files, chart_spec)
+        data = build_chat_excel(question, answer, chart=chart, rows=rows)
+    elif artifact_type == "csv":
+        rows = rows_for_export(tool_results, files, chart)
+        data = build_csv_report(rows)
+    else:
+        raise ValueError(f"Formato de archivo no compatible: {artifact_type}")
+    label, file_name, mime = ARTIFACT_DOWNLOADS[artifact_type]
+    return {
+        "type": artifact_type,
+        "label": label,
+        "file_name": file_name,
+        "mime": mime,
+        "data": data,
+    }
+
+
+def _render_artifact_download(
+    message: dict[str, Any], index: int, prefix: str, source_id: str
+) -> None:
+    artifact = message.get("artifact")
+    if not isinstance(artifact, dict) or artifact.get("type") not in ARTIFACT_DOWNLOADS:
+        return
+    st.download_button(
+        artifact["label"],
+        data=artifact["data"],
+        file_name=artifact["file_name"],
+        mime=artifact["mime"],
+        key=f"{prefix}download_{source_id[:8]}_{artifact['type']}_{index}",
+        on_click="ignore",
+    )
+
+
+def _requests_chart(question: str) -> bool:
+    normalized = question.casefold()
+    return any(term in normalized for term in ("gráfic", "grafic", "chart", "visualiza"))
+
+
+def _is_artifact_choice_question(sentence: str) -> bool:
+    normalized = sentence.casefold()
+    return (
+        ("?" in sentence or "¿" in sentence)
+        and any(
+            term in normalized
+            for term in ("formato", "prefieres", "prefiere", "deseas", "desea", "quieres", "quiere")
+        )
+        and any(
+            term in normalized
+            for term in ("pptx", "powerpoint", "pdf", "xlsx", "excel", "csv")
+        )
+    )
+
+
+def _answer_requests_clarification(answer: str) -> bool:
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÜ¿])|\n+", answer)
+    return any(
+        ("?" in sentence or "¿" in sentence)
+        and not _is_artifact_choice_question(sentence)
+        for sentence in sentences
+    )
+
+
+def _remove_unavailable_artifact_claims(answer: str) -> str:
+    denial_phrases = (
+        "no se ha descargado",
+        "no se ha generado",
+        "no se ha creado",
+        "no permiten crear",
+        "no permite crear",
+        "no puedo cumplir",
+        "no puedo generar",
+        "no puedo crear",
+        "no puedo entregar",
+        "no es posible generar",
+        "no está disponible",
+        "no esta disponible",
+        "incompleta para generar",
+        "incompleto para generar",
+    )
+    workflow_phrases = (
+        "publish_report",
+        "herramienta",
+        "interfaz",
+        "opción de generar",
+        "opcion de generar",
+        "reportes locales",
+        "selecciona el formato",
+        "seleccionar el formato",
+        "confirma la exportación",
+        "confirma la exportacion",
+        "no es necesario invocar",
+        "se descargará",
+        "se descargara",
+        "descargará automáticamente",
+        "descargara automaticamente",
+        "desde la aplicación",
+        "desde la aplicacion",
+        "resumen anterior",
+    )
+    artifact_terms = (
+        "archivo",
+        "pptx",
+        "powerpoint",
+        "presentación",
+        "presentacion",
+        "exportación",
+        "exportacion",
+        "descarga",
+        "herramientas disponibles",
+    )
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÜ¿])|\n+", answer)
+    remaining = [
+        sentence.strip()
+        for sentence in sentences
+        if sentence.strip()
+        and not _is_artifact_choice_question(sentence)
+        and not any(
+            phrase in sentence.casefold() for phrase in workflow_phrases
+        )
+        and not (
+            any(phrase in sentence.casefold() for phrase in denial_phrases)
+            and any(term in sentence.casefold() for term in artifact_terms)
+        )
+    ]
+    return " ".join(remaining) or "El archivo solicitado se generó con la evidencia disponible."
+
+
+def select_view(view: str) -> None:
+    st.session_state.obsagent_tabs = view
 
 
 def show_error(error: Exception) -> None:
@@ -53,488 +388,360 @@ def show_error(error: Exception) -> None:
             "Verifica que Ollama esté disponible y que la URL y el modelo "
             "configurados sean correctos."
         )
-    elif isinstance(error, RuntimeError) and "colección" in str(error).lower():
+    elif isinstance(error, RuntimeError) and "collection" in str(error).lower():
         st.caption(
             "Prepara las colecciones de origen y agregados siguiendo "
             "ChromaDB/README.md."
         )
 
 
-st.set_page_config(
-    page_title="Banamex | ObsAgent · Análisis de Cartera",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+def render_conversation(
+    service: QueryService, state_key: str, *, dashboard_context: dict[str, Any] | None = None,
+    source_path: str | None = None, widget_prefix: str | None = None,
+) -> None:
+    all_messages = st.session_state.setdefault(state_key, [])
+    fraud_chat = state_key == "fraud_messages"
+    dashboard = dashboard_context is not None and not fraud_chat
+    prefix = widget_prefix if widget_prefix is not None else ("dashboard_" if dashboard else "")
+    pending_requests = st.session_state.setdefault(f"{state_key}_pending_requests", {})
+    for message in all_messages:
+        message.pop("trace", None)
+        message.pop("presentation", None)
 
-st.markdown(
+    if st.button(
+        "Borrar conversación",
+        key=f"{prefix}clear_conversation",
+        on_click=_clear_conversation,
+        args=(state_key, prefix),
+    ):
+        return
+
+    st.caption(
+        "El historial y los archivos cargados se conservan solo durante esta "
+        "sesión; «Borrar conversación» los elimina."
+    )
+    files = _render_file_uploads(prefix)
+    source_id = conversation_source_id(source_path, dashboard_context, files)
+    messages = [
+        message for message in all_messages
+        if message.get("source_id") == source_id
+    ]
+    source_changed = any(
+        message.get("source_id") != source_id for message in all_messages
+    )
+    if source_changed:
+        st.info(
+            "Cambió la fuente o el contexto. Para evitar mezclar datos, el "
+            "historial anterior no se usará en esta conversación."
+        )
+    suggestions_slot = st.empty()
+    suggested_question = None
+    if not messages:
+        st.info("Escribe una pregunta sobre la vista actual." if dashboard else
+                "Empieza con una pregunta, por ejemplo: «¿Qué cosechas tienen la mayor tasa de morosidad?»")
+        suggestion_group = (
+            "fraud" if fraud_chat else "dashboard" if dashboard else "portfolio"
+        )
+        with suggestions_slot.container():
+            suggested_question = st.pills(
+                "Preguntas sugeridas",
+                SUGGESTED_QUESTIONS[suggestion_group],
+                key=f"{prefix}suggested_questions_{source_id[:8]}",
+                selection_mode="single",
+                width="stretch",
+                wrap=True,
+            )
+
+    for index, message in enumerate(messages):
+        with st.chat_message(message["role"]):
+            content = message["content"]
+            if message["role"] == "assistant":
+                content = display_answer(content)
+            st.markdown(content)
+            if chart := message.get("chart"):
+                render_response_chart(chart)
+            if message["role"] == "assistant":
+                if message.get("context_notice"):
+                    st.info(message["context_notice"])
+                if message.get("artifact"):
+                    st.success("El archivo solicitado está listo para descargar.")
+                _render_artifact_download(
+                    message, index, prefix, source_id
+                )
+
+    prompt = st.chat_input(
+        "Pregunta sobre estos resultados de fraude" if fraud_chat else
+        "Pregunta sobre los datos del panel" if dashboard else
+        "Por ejemplo: Compara cosechas recientes por tasa de morosidad",
+        key=f"{prefix}chat_input",
+    )
+    prompt = prompt or suggested_question
+    if not prompt:
+        return
+    suggestions_slot.empty()
+    try:
+        request, context_omitted = build_agent_request(
+            prompt, all_messages, source_id, files, dashboard_context
+        )
+    except ValueError as error:
+        st.error(str(error))
+        return
+
+    pending_task = pending_requests.get(source_id)
+    if pending_task:
+        artifact_question = "\n".join(
+            [pending_task["question"], *pending_task.get("clarifications", []), prompt]
+        )
+    else:
+        artifact_question = prompt
+    all_messages.append({
+        "role": "user",
+        "content": prompt,
+        "source_id": source_id,
+        "attachment_names": [file.name for file in files],
+    })
+    with st.chat_message("user"):
+        st.markdown(prompt)
+    with st.chat_message("assistant"):
+        with st.spinner("Analizando tu consulta y preparando la respuesta..."):
+            try:
+                result = asyncio.run(service.query(request))
+                answer = display_answer(result["final_answer"])
+                if not answer:
+                    st.warning("El agente no generó una respuesta.")
+                    return
+                findings = result.get("research_findings")
+                if not isinstance(findings, dict):
+                    raise ValueError("El agente devolvió resultados de investigación no válidos.")
+                tool_results = findings.get("tool_results")
+                if not isinstance(tool_results, list) or any(
+                    not isinstance(call, dict) for call in tool_results
+                ):
+                    raise ValueError("El agente devolvió resultados de herramientas no válidos.")
+                if (dashboard_context and dashboard_context.get("tipo") == "deteccion_fraude_c45") or any(
+                    call.get("tool") == "detectar_fraude" for call in tool_results
+                ):
+                    answer = (
+                        "**Las clasificaciones son resultados del modelo C4.5; no "
+                        "confirman fraude ni sustituyen una revisión operativa.**\n\n" + answer
+                    )
+                chart = build_response_chart(
+                    tool_results,
+                    prompt, KPI_LABELS, NON_PERCENTAGE_METRICS,
+                )
+                chart_spec = result.get("chart_spec")
+                needs_clarification = result.get("needs_clarification", False)
+                artifact_type = result.get("artifact_type")
+                explicit_artifact_type = (
+                    requested_artifact_type(prompt)
+                    or requested_artifact_type(artifact_question)
+                )
+                chart_error = None
+                if chart_spec is not None and files:
+                    try:
+                        chart = build_uploaded_file_chart(files, chart_spec)
+                    except ValueError as error:
+                        chart_error = error
+                if chart_error or (_requests_chart(prompt) and chart is None):
+                    needs_clarification = True
+                    artifact_type = None
+                    chart_spec = None
+                    answer += (
+                        "\n\nNo pude crear la gráfica con los datos disponibles. "
+                        "Indica qué columna usar como categoría y cuál como valor."
+                    )
+                    st.warning(
+                        str(chart_error)
+                        if chart_error
+                        else "La consulta no produjo datos compatibles con una gráfica."
+                    )
+                has_research_evidence = any(
+                    call.get("result")
+                    and not (
+                        isinstance(call.get("result"), dict)
+                        and call["result"].get("error")
+                    )
+                    for call in tool_results
+                )
+                has_available_evidence = (
+                    chart is not None or bool(files) or has_research_evidence
+                )
+                if (
+                    needs_clarification
+                    and explicit_artifact_type
+                    and has_available_evidence
+                    and chart_error is None
+                    and not (_requests_chart(prompt) and chart is None)
+                    and not _answer_requests_clarification(answer)
+                ):
+                    needs_clarification = False
+                if needs_clarification:
+                    artifact_type = None
+                    if pending_task:
+                        clarifications = [
+                            *pending_task.get("clarifications", []), prompt
+                        ]
+                        original_question = pending_task["question"]
+                    else:
+                        clarifications = []
+                        original_question = prompt
+                    pending_requests[source_id] = {
+                        "question": original_question,
+                        "clarifications": clarifications,
+                    }
+                else:
+                    pending_requests.pop(source_id, None)
+                    if explicit_artifact_type:
+                        artifact_type = explicit_artifact_type
+                        if requested_artifact_type(prompt):
+                            artifact_question = prompt
+                    else:
+                        artifact_type = (
+                            requested_artifact_type(artifact_question) or artifact_type
+                        )
+
+                message = {
+                    "role": "assistant",
+                    "content": answer,
+                    "question": prompt,
+                    "chart": chart,
+                    "source_id": source_id,
+                    "needs_clarification": needs_clarification,
+                }
+                if context_omitted:
+                    message["context_notice"] = (
+                        "Parte del historial, del contexto del panel o de los "
+                        "archivos adjuntos se recortó para respetar el límite de "
+                        "contexto. Si falta un dato necesario, vuelve a compartirlo."
+                    )
+                all_messages.append(message)
+                if artifact_type:
+                    try:
+                        artifact_label = ARTIFACT_DOWNLOADS[artifact_type][0]
+                        generation_label = artifact_label.removeprefix("Descargar ")
+                        artifact_answer = _remove_unavailable_artifact_claims(answer)
+                        with st.spinner(f"Generando {generation_label}..."):
+                            message["artifact"] = _make_artifact(
+                                service,
+                                artifact_type,
+                                artifact_question,
+                                artifact_answer,
+                                chart,
+                                chart_spec,
+                                tool_results,
+                                files,
+                            )
+                        answer = artifact_answer
+                        message["content"] = answer
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        KeyError,
+                        OSError,
+                        requests.exceptions.RequestException,
+                    ) as error:
+                        st.error(f"No se pudo generar el archivo: {error}")
+                st.markdown(answer)
+                render_research_notices(findings)
+                if chart:
+                    render_response_chart(chart)
+                if message.get("context_notice"):
+                    st.info(message["context_notice"])
+                if message.get("artifact"):
+                    st.success("El archivo solicitado está listo para descargar.")
+                _render_artifact_download(
+                    message, len(messages), prefix, source_id
+                )
+            except (RuntimeError, ValueError, KeyError, requests.exceptions.RequestException) as error:
+                show_error(error)
+
+
+st.set_page_config(
+    page_title="ObsAgent | Análisis de cartera",
+    page_icon=":material/monitoring:",
+    layout="wide",
+)
+st.logo(BytesIO(banamex_logo_png()), size="large")
+hero_style, hero_markup = (
     """
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap');
-
-    :root {
-        --bnx-red: #E6003C;
-        --bnx-navy-dark: #071522;
-        --bnx-navy: #0B2030;
-        --bnx-teal: #18B9AA;
-        --bnx-mint: #53E8C8;
-        --bnx-bg: #F4F7F8;
-        --bnx-surface: #FFFFFF;
-        --bnx-text: #0B2030;
-        --bnx-muted: #5C6F7E;
-        --bnx-border: #E2E8ED;
-    }
-
-    /* Forzar tema claro y alto contraste */
-    .stApp,
-    [data-testid="stAppViewContainer"],
-    [data-testid="stMain"],
-    [data-testid="stHeader"] {
-        background-color: var(--bnx-bg) !important;
-        color: var(--bnx-text) !important;
-    }
-
-    [data-testid="stMain"] .block-container {
-        padding-top: 2.25rem !important;
-    }
-
-    html, body, [class*="css"] {
-        font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-        color: var(--bnx-text);
-    }
-
-    h1, h2, h3, h4, h5, .obs-hero__wordmark {
-        font-family: 'Plus Jakarta Sans', sans-serif !important;
-    }
-
-    /* Barra lateral oscura */
-    section[data-testid="stSidebar"] {
-        background-color: var(--bnx-navy-dark) !important;
-        border-right: 1px solid rgba(255, 255, 255, 0.08);
-    }
-    section[data-testid="stSidebar"] * {
-        color: #E2ECEA !important;
-    }
-    section[data-testid="stSidebar"] .stTextInput input {
-        background-color: #0F2537 !important;
-        color: #FFFFFF !important;
-        border: 1px solid rgba(255, 255, 255, 0.16) !important;
-        border-radius: 10px !important;
-    }
-    section[data-testid="stSidebar"] [data-testid="stExpander"] {
-        background-color: #0B2030 !important;
-        border: 1px solid rgba(255, 255, 255, 0.1) !important;
-        border-radius: 10px !important;
-    }
-
-    /* Inputs y contenedores principales */
-    [data-testid="stMain"] .stSelectbox > div > div,
-    [data-testid="stMain"] .stNumberInput input,
-    [data-testid="stMain"] .stTextInput input {
-        background-color: #FFFFFF !important;
-        color: var(--bnx-navy-dark) !important;
-        border: 1px solid var(--bnx-border) !important;
-        border-radius: 10px !important;
-    }
-    [data-testid="stMain"] label,
-    [data-testid="stMain"] p,
-    [data-testid="stMain"] h1,
-    [data-testid="stMain"] h2,
-    [data-testid="stMain"] h3,
-    [data-testid="stMain"] h4,
-    [data-testid="stMain"] h5 {
-        color: var(--bnx-text);
-    }
-    [data-testid="stVerticalBlockBorderWrapper"] {
-        background-color: #FFFFFF !important;
-        border: 1px solid var(--bnx-border) !important;
-        border-radius: 16px !important;
-        box-shadow: 0 2px 12px rgba(7, 21, 34, 0.03) !important;
-    }
-
-    /* Hero Banner */
     .obs-hero {
         background:
-            radial-gradient(circle at 88% 20%, rgba(24, 185, 170, 0.24), transparent 42%),
-            radial-gradient(circle at 96% 85%, rgba(230, 0, 60, 0.25), transparent 38%),
-            linear-gradient(125deg, #071522 0%, #0B2030 58%, #103242 100%);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 22px;
+            radial-gradient(ellipse at 92% 10%, rgba(230, 0, 60, 0.22), transparent 34%),
+            linear-gradient(120deg, #071522, #0B2030);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 26px;
         color: #FFFFFF;
-        padding: 2rem 2.4rem;
+        padding: 2rem;
         margin-bottom: 1.5rem;
-        box-shadow: 0 18px 40px rgba(7, 21, 34, 0.12);
-        display: grid;
-        grid-template-columns: 1.65fr 1fr;
-        gap: 2rem;
-        align-items: center;
-    }
-    @media (max-width: 900px) {
-        .obs-hero {
-            grid-template-columns: 1fr;
-        }
+        box-shadow: 0 18px 48px rgba(7, 21, 34, 0.14);
     }
     .obs-hero__brand {
         align-items: center;
         display: flex;
-        gap: 0.65rem;
-        margin-bottom: 0.9rem;
-    }
-    .obs-hero__logo {
-        height: 1.6rem;
-        width: 1.6rem;
-    }
-    .obs-hero__wordmark {
-        color: #FFFFFF !important;
-        font-size: 0.95rem;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-    }
-    .obs-hero__divider {
-        background: rgba(255, 255, 255, 0.28);
-        height: 1rem;
-        margin: 0 0.2rem;
-        width: 1px;
+        margin-bottom: 1.35rem;
     }
     .obs-hero__product {
-        color: #CBE0DC !important;
-        font-size: 0.78rem;
+        color: #DDE6E4;
+        font-size: 0.8rem;
         font-weight: 600;
-        letter-spacing: 0.04em;
+    }
+    .obs-hero__label {
+        color: #80F4DC;
+        font-size: 0.75rem;
+        font-weight: 700;
+        letter-spacing: 0.12em;
         text-transform: uppercase;
     }
     .obs-hero h1 {
-        color: #FFFFFF !important;
-        font-size: clamp(1.9rem, 3.3vw, 2.7rem) !important;
-        font-weight: 800 !important;
-        letter-spacing: -0.03em !important;
-        line-height: 1.1 !important;
-        margin: 0 0 0.7rem 0 !important;
-    }
-    .obs-hero__accent {
-        color: var(--bnx-mint) !important;
+        color: #FFFFFF;
+        font-size: clamp(2rem, 4vw, 3.2rem);
+        letter-spacing: -0.035em;
+        line-height: 1.1;
+        margin: 0.5rem 0;
+        padding: 0;
     }
     .obs-hero p {
-        color: #C3D4DC !important;
-        font-size: 0.94rem;
-        line-height: 1.5;
+        color: #DDE6E4;
         margin: 0;
-        max-width: 38rem;
+        max-width: 42rem;
     }
-    .obs-hero__glass {
-        background: rgba(255, 255, 255, 0.06);
-        backdrop-filter: blur(12px);
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        border-radius: 16px;
-        padding: 1.25rem 1.4rem;
-    }
-    .obs-hero__glass-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 0.5rem;
-    }
-    .obs-hero__glass-title {
-        color: #A7BFC9 !important;
-        font-size: 0.78rem;
-        font-weight: 600;
-    }
-    .obs-hero__live-pill {
-        background: rgba(83, 232, 200, 0.16);
-        color: var(--bnx-mint) !important;
-        font-size: 0.68rem;
-        font-weight: 700;
-        letter-spacing: 0.08em;
-        padding: 0.2rem 0.55rem;
-        border-radius: 999px;
-    }
-    .obs-hero__glass-metric {
-        color: #FFFFFF !important;
-        font-family: 'Plus Jakarta Sans', sans-serif;
-        font-size: 1.85rem;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-    }
-    .obs-hero__glass-sub {
-        color: #8FAAB7 !important;
-        font-size: 0.78rem;
-        margin-top: 0.35rem;
-    }
-
-    /* Marca en barra lateral */
-    .obs-sidebar__brand {
-        align-items: center;
-        display: flex;
-        gap: 0.6rem;
-        margin-bottom: 0.25rem;
-    }
-    .obs-sidebar__logo {
-        height: 1.65rem;
-        width: 1.65rem;
-    }
-    .obs-sidebar__wordmark {
-        color: #FFFFFF !important;
-        font-family: 'Plus Jakarta Sans', sans-serif;
-        font-size: 1.15rem;
-        font-weight: 800;
-    }
-    .obs-sidebar__product {
-        color: #8CA3B5 !important;
-        font-size: 0.78rem;
-        margin-left: 2.25rem;
-    }
-    .obs-sidebar__status {
-        background: rgba(24, 185, 170, 0.12);
-        border: 1px solid rgba(24, 185, 170, 0.28);
-        border-radius: 12px;
-        padding: 0.75rem 0.9rem;
-        margin-top: 1.25rem;
-    }
-    .obs-sidebar__status-title {
-        color: #53E8C8 !important;
-        font-size: 0.78rem;
-        font-weight: 700;
-        display: flex;
-        align-items: center;
-        gap: 0.45rem;
-    }
-    .obs-sidebar__dot {
-        height: 7px;
-        width: 7px;
-        background-color: #53E8C8;
-        border-radius: 50%;
-        display: inline-block;
-    }
-    .obs-sidebar__status-sub {
-        color: #9EB3C2 !important;
-        font-size: 0.72rem;
-        margin-top: 0.2rem;
-    }
-
-    /* Pestañas con contraste corregido en activo e inactivo */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 0.4rem;
-        background-color: #FFFFFF !important;
-        padding: 0.4rem;
-        border-radius: 12px;
-        border: 1px solid var(--bnx-border);
-        margin-bottom: 1.25rem;
-    }
-    .stTabs [data-baseweb="tab"] {
-        height: 2.5rem;
-        border-radius: 8px;
-        font-family: 'Plus Jakarta Sans', sans-serif;
-        font-weight: 700;
-        font-size: 0.88rem;
-        background-color: transparent !important;
-        padding: 0 1.25rem;
-        border: none !important;
-    }
-    .stTabs [data-baseweb="tab"] p,
-    .stTabs [data-baseweb="tab"] span {
-        color: var(--bnx-muted) !important;
-        font-weight: 700 !important;
-    }
-    .stTabs [aria-selected="true"] {
-        background-color: var(--bnx-navy-dark) !important;
-    }
-    .stTabs [aria-selected="true"] p,
-    .stTabs [aria-selected="true"] span {
-        color: #FFFFFF !important;
-    }
-    .stTabs [data-baseweb="tab-highlight"] {
-        display: none;
-    }
-
-    /* Tarjetas de métricas */
-    .bnx-stat-card {
-        background: #FFFFFF;
-        border: 1px solid var(--bnx-border);
-        border-top: 3px solid var(--bnx-red);
-        border-radius: 14px;
-        padding: 1.2rem 1.35rem;
-        box-shadow: 0 2px 10px rgba(7, 21, 34, 0.03);
-    }
-    .bnx-stat-card--teal {
-        border-top-color: var(--bnx-teal);
-    }
-    .bnx-stat-card--navy {
-        border-top-color: var(--bnx-navy);
-    }
-    .bnx-stat-label {
-        color: var(--bnx-muted) !important;
-        font-size: 0.76rem;
-        font-weight: 600;
-        margin-bottom: 0.4rem;
-    }
-    .bnx-stat-val {
-        color: var(--bnx-navy-dark) !important;
-        font-family: 'Plus Jakarta Sans', sans-serif;
-        font-size: 1.9rem;
-        font-weight: 800;
-        letter-spacing: -0.03em;
-        line-height: 1.1;
-    }
-    .bnx-stat-foot {
-        color: var(--bnx-muted) !important;
-        font-size: 0.75rem;
-        margin-top: 0.45rem;
-    }
-
-    /* Tarjetas de hallazgos */
-    .bnx-insight {
-        border-radius: 12px;
-        padding: 0.95rem 1.15rem;
-        margin-bottom: 0.75rem;
-        border: 1px solid var(--bnx-border);
-        background: #F9FBFC;
-    }
-    .bnx-insight--alert {
-        background: #FFF6F8;
-        border-color: #FAD1DC;
-    }
-    .bnx-insight--positive {
-        background: #F2FBF9;
-        border-color: #C7EFE7;
-    }
-    .bnx-insight-head {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 0.3rem;
-    }
-    .bnx-insight-title {
-        font-family: 'Plus Jakarta Sans', sans-serif;
-        font-size: 0.86rem;
-        font-weight: 700;
-        color: var(--bnx-navy-dark) !important;
-    }
-    .bnx-pill-high {
-        background: #FDE2E8;
-        color: #B5002F !important;
-        font-size: 0.65rem;
-        font-weight: 800;
-        padding: 0.15rem 0.5rem;
-        border-radius: 6px;
-        letter-spacing: 0.05em;
-    }
-    .bnx-pill-pos {
-        background: #D6F5EE;
-        color: #0D7A6E !important;
-        font-size: 0.65rem;
-        font-weight: 800;
-        padding: 0.15rem 0.5rem;
-        border-radius: 6px;
-        letter-spacing: 0.05em;
-    }
-    .bnx-insight-body {
-        font-size: 0.8rem;
-        color: var(--bnx-muted) !important;
-        line-height: 1.45;
-    }
-
-    /* Botones */
-    .stButton > button {
-        border-radius: 10px;
-        font-family: 'Plus Jakarta Sans', sans-serif;
-        font-weight: 600;
-        font-size: 0.82rem;
-        border: 1px solid var(--bnx-border);
-        background-color: #FFFFFF !important;
-        color: var(--bnx-navy-dark) !important;
-        transition: all 0.15s ease;
-    }
-    .stButton > button:hover {
-        border-color: var(--bnx-teal);
-        background-color: #F2FBF9 !important;
-    }
-
-    /* Mensajes y caja de chat */
-    [data-testid="stChatMessage"] {
-        background-color: #FFFFFF !important;
-        border: 1px solid var(--bnx-border) !important;
-        border-radius: 14px !important;
-        padding: 1rem 1.25rem !important;
-    }
-    [data-testid="stChatInput"] textarea {
-        background-color: #FFFFFF !important;
-        color: var(--bnx-navy-dark) !important;
+    @media (prefers-reduced-motion: no-preference) {
+        .obs-hero {
+            animation: obs-hero-enter 220ms ease-out;
+        }
+        @keyframes obs-hero-enter {
+            from { opacity: 0.85; transform: translateY(4px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
     }
     </style>
-
     <header class="obs-hero">
-        <div>
-            <div class="obs-hero__brand">
-                <svg class="obs-hero__logo" role="img" aria-label="Banamex" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-                    <g fill="#E6003C">
-                        <circle cx="20" cy="5.5" r="4.3"/><circle cx="30.3" cy="9.7" r="4.3"/>
-                        <circle cx="34.5" cy="20" r="4.3"/><circle cx="30.3" cy="30.3" r="4.3"/>
-                        <circle cx="20" cy="34.5" r="4.3"/><circle cx="9.7" cy="30.3" r="4.3"/>
-                        <circle cx="5.5" cy="20" r="4.3"/><circle cx="9.7" cy="9.7" r="4.3"/>
-                        <circle cx="20" cy="20" r="3.3"/>
-                    </g>
-                </svg>
-                <span class="obs-hero__wordmark">Banamex</span>
-                <span class="obs-hero__divider"></span>
-                <span class="obs-hero__product">ObsAgent · Panorama de Cartera</span>
-            </div>
-            <h1>Claridad para decidir. <span class="obs-hero__accent">Inteligencia para actuar.</span></h1>
-            <p>ObsAgent transforma señales financieras y agregados de cosechas en hallazgos claros, trazables y listos para convertir en acción.</p>
+        <div class="obs-hero__brand">
+            <span class="obs-hero__product">ObsAgent · Inteligencia de cartera</span>
         </div>
-        <div class="obs-hero__glass">
-            <div class="obs-hero__glass-header">
-                <span class="obs-hero__glass-title">Centro de Inteligencia</span>
-                <span class="obs-hero__live-pill">DATOS VERIFICADOS</span>
-            </div>
-            <div class="obs-hero__glass-metric">ObsAgent IA</div>
-            <div class="obs-hero__glass-sub">Monitoreo continuo de cosechas, riesgo crediticio y margen operativo.</div>
-        </div>
+        <div class="obs-hero__label">Claridad en la complejidad</div>
+        <h1>Claridad para decidir. Inteligencia para actuar.</h1>
+        <p>Explora tu cartera y convierte los datos en respuestas basadas en evidencia.</p>
     </header>
-    """,
-    unsafe_allow_html=True,
-)
+    """
+).split("</style>", 1)
+st.markdown(f"{hero_style}</style>", unsafe_allow_html=True)
+hero_slot = st.empty()
+hero_slot.markdown(hero_markup, unsafe_allow_html=True)
 
 default_path = os.getenv("OBSAGENT_CHROMA_PATH", str(DEFAULT_CHROMA_PATH))
 with st.sidebar:
-    st.markdown(
-        """
-        <div class="obs-sidebar__brand">
-            <svg class="obs-sidebar__logo" role="img" aria-label="Banamex" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-                <g fill="#E6003C">
-                    <circle cx="20" cy="5.5" r="4.3"/><circle cx="30.3" cy="9.7" r="4.3"/>
-                    <circle cx="34.5" cy="20" r="4.3"/><circle cx="30.3" cy="30.3" r="4.3"/>
-                    <circle cx="20" cy="34.5" r="4.3"/><circle cx="9.7" cy="30.3" r="4.3"/>
-                    <circle cx="5.5" cy="20" r="4.3"/><circle cx="9.7" cy="9.7" r="4.3"/>
-                    <circle cx="20" cy="20" r="3.3"/>
-                </g>
-            </svg>
-            <span class="obs-sidebar__wordmark">Banamex</span>
-        </div>
-        <div class="obs-sidebar__product">ObsAgent · Inteligencia de Cartera</div>
-        """,
-        unsafe_allow_html=True,
-    )
     st.divider()
-    st.markdown("##### Fuentes de datos")
+    st.subheader("Origen de datos")
     chroma_path = st.text_input(
         "Directorio de ChromaDB",
         value=default_path,
         help="Directorio con base_cards_sintetica y su colección de agregados.",
     )
-    st.caption("Usa un directorio local de ChromaDB con las colecciones requeridas.")
+    st.caption("Usa un directorio local de ChromaDB con las dos colecciones requeridas.")
     with st.expander("Configuración de conexión"):
         st.caption("Configura Ollama con CHAT_MODEL y OLLAMA_BASE_URL en .env.")
-
-    st.markdown(
-        """
-        <div class="obs-sidebar__status">
-            <div class="obs-sidebar__status-title">
-                <span class="obs-sidebar__dot"></span> Sistemas operativos
-            </div>
-            <div class="obs-sidebar__status-sub">Colecciones locales conectadas</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
 try:
     service = get_service(chroma_path)
@@ -542,515 +749,673 @@ except (RuntimeError, ValueError, requests.exceptions.RequestException) as error
     show_error(error)
     st.stop()
 
-chat_tab, dashboard_tab = st.tabs(["Conversar con ObsAgent", "Panel de Cartera"])
+home_tab, capabilities_tab, chat_tab, dashboard_tab, fraud_tab = st.tabs(
+    ["Inicio", "Cómo funciona", "Conversar con ObsAgent", "Panel de cartera", "Detección de fraude"],
+    on_change="rerun",
+    key="obsagent_tabs",
+)
+if not home_tab.open:
+    hero_slot.empty()
+
+with home_tab:
+    st.badge("Inteligencia de cartera", icon=":material/analytics:", color="blue")
+    st.subheader("Tu espacio de inteligencia de cartera")
+    st.caption(
+        "Explora indicadores, plantea preguntas y genera informes de cartera."
+    )
+    explain, ask, explore, detect = st.columns(4)
+    with explain:
+        with st.container(border=True, height="stretch"):
+            st.markdown("### :material/fact_check: Entiende el proceso")
+            st.caption(
+                "Conoce las herramientas disponibles y los límites del flujo actual."
+            )
+            st.button(
+                "Ver capacidades",
+                key="home_capabilities",
+                on_click=select_view,
+                args=("Cómo funciona",),
+                icon=":material/arrow_forward:",
+                width="stretch",
+            )
+    with ask:
+        with st.container(border=True, height="stretch"):
+            st.markdown("### :material/forum: Pregunta al agente")
+            st.caption(
+                "Analiza segmentos y cosechas con herramientas de cálculo validadas."
+            )
+            st.button(
+                "Iniciar análisis",
+                key="home_chat",
+                on_click=select_view,
+                args=("Conversar con ObsAgent",),
+                icon=":material/arrow_forward:",
+                width="stretch",
+            )
+    with explore:
+        with st.container(border=True, height="stretch"):
+            st.markdown("### :material/monitoring: Explora la cartera")
+            st.caption(
+                "Consulta indicadores, compara cosechas y visualiza su distribución."
+            )
+            st.button(
+                "Abrir panel",
+                key="home_dashboard",
+                on_click=select_view,
+                args=("Panel de cartera",),
+                type="primary",
+                icon=":material/arrow_forward:",
+                width="stretch",
+            )
+    with detect:
+        with st.container(border=True, height="stretch"):
+            st.markdown("### :material/security: Detecta fraude")
+            st.caption(
+                "Clasifica transacciones con el detector C4.5 disponible."
+            )
+            st.button(
+                "Analizar transacciones",
+                key="home_fraud",
+                on_click=select_view,
+                args=("Detección de fraude",),
+                icon=":material/arrow_forward:",
+                width="stretch",
+            )
+    st.caption(
+        "El panel consulta agregados locales. El chat requiere Ollama; "
+        "los tiempos dependen del modelo y del volumen consultado."
+    )
 
 with chat_tab:
-    col_title, col_clear = st.columns([4.5, 1])
-    with col_title:
-        st.markdown("### Asistente Analítico de Cartera")
-        st.caption(
-            "Consulta indicadores, compara cosechas o explora segmentos usando el modelo configurado."
-        )
-    with col_clear:
-        st.write("")
-        if st.button("Borrar conversación", key="clear_conversation", use_container_width=True):
-            st.session_state.obsagent_messages = []
-            st.rerun()
-
-    if "obsagent_messages" not in st.session_state:
-        st.session_state.obsagent_messages = []
-
-    sample_prompts = [
-        "¿Qué cosechas tienen la mayor tasa de morosidad?",
-        "Compara el índice de eficiencia entre las cosechas recientes",
-        "¿Cuál es la evolución del margen operativo por cosecha?",
-    ]
-
-    selected_sample = None
-    if not st.session_state.obsagent_messages:
-        st.markdown("##### Consultas sugeridas")
-        q_cols = st.columns(3)
-        for idx, sample in enumerate(sample_prompts):
-            with q_cols[idx]:
-                if st.button(sample, key=f"sample_{idx}", use_container_width=True):
-                    selected_sample = sample
-
-    for message in st.session_state.obsagent_messages:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
-
-    chat_input_prompt = st.chat_input(
-        "Por ejemplo: Compara cosechas recientes por tasa de morosidad"
+    st.subheader("Analiza tu cartera", icon=":material/forum:")
+    st.caption(
+        "Consulta indicadores, compara cosechas o explora segmentos. "
+        "ObsAgent te ayuda a analizar tu cartera."
     )
-    prompt = selected_sample or chat_input_prompt
+    if chat_tab.open:
+        render_conversation(service, "obsagent_messages", source_path=chroma_path)
 
-    if prompt:
-        st.session_state.obsagent_messages.append(
-            {"role": "user", "content": prompt}
+with capabilities_tab:
+    st.subheader("Capacidades del agente")
+    st.caption(
+        "La disponibilidad de una herramienta no garantiza que el modelo la use "
+        "en cada consulta."
+    )
+    left, right = st.columns(2)
+    with left:
+                with st.container(border=True):
+                    st.markdown("### :material/build: Herramientas disponibles")
+                    st.caption(
+                        "El modelo selecciona herramientas; Python valida los argumentos "
+                        "y calcula los indicadores con los agregados de ChromaDB."
+                    )
+                    for tool in service.available_tools():
+                        st.markdown(f"**{TOOL_LABELS.get(tool['name'], tool['name'])}**")
+                        st.caption(tool["description"])
+    with right:
+                with st.container(border=True):
+                    st.markdown("### :material/route: Flujo multiagente")
+                    st.write(
+                        "El orquestador coordina al investigador y al redactor. "
+                        "El redactor añade una llamada al modelo."
+                    )
+                    st.markdown("### :material/menu_book: Diccionario de variables")
+                    st.write(
+                        "El agente recibe definiciones breves y puede consultar otras "
+                        "del diccionario local. Son contexto, no una validación de datos. "
+                        "Las definiciones se envían al servidor Ollama configurado."
+                    )
+                    st.markdown("### :material/menu_book: Guías del repositorio")
+                    st.write(
+                        "El agente puede consultar estas guías durante una respuesta. "
+                        "Consultar una guía no implementa ni ejecuta sus acciones. "
+                        "El contenido consultado se envía al servidor Ollama configurado."
+                    )
+                    if capabilities_tab.open:
+                        for skill in available_skill_guides():
+                            state = {
+                                "guide_only": "guía disponible",
+                                "empty": "guía vacía",
+                                "missing": "guía ausente",
+                            }[skill["status"]]
+                            st.caption(f'{SKILL_LABELS.get(skill["name"], skill["name"])}: {state}')
+                    st.markdown("### :material/shield: Límites")
+                    st.write(
+                        "El modelo puede equivocarse, elegir una herramienta incorrecta "
+                        "o responder sin usar ninguna. Contrasta la respuesta con el "
+                        "indicador, periodo y filtros solicitados."
+                    )
+
+with fraud_tab:
+    if fraud_tab.open:
+        st.subheader("Detección de fraude con C4.5", icon=":material/security:")
+        st.caption(
+            "Carga hasta 20 transacciones con las variables del modelo. Si el CSV "
+            "incluye `Class`, esa etiqueta se ignora al clasificar."
         )
-        with st.chat_message("user"):
-            st.markdown(prompt)
+        if not TRAINING_DATA_PATH.is_file():
+            st.warning(
+                "No se encontró el conjunto de entrenamiento requerido en "
+                f"`{TRAINING_DATA_PATH}`. Agrega ese archivo para habilitar las "
+                "clasificaciones."
+            )
+        uploaded_file = st.file_uploader(
+            "CSV de transacciones",
+            type=["csv"],
+            key="fraud_detection_csv",
+        )
+        if uploaded_file is not None:
+            try:
+                frame = pd.read_csv(uploaded_file)
+                if "Class" in frame.columns:
+                    frame = frame.drop(columns=["Class"])
+                features = fraud_feature_names()
+                missing = [feature for feature in features if feature not in frame.columns]
+                extra = [column for column in frame.columns if column not in features]
+                if missing or extra:
+                    details = []
+                    if missing:
+                        details.append(f"faltan campos: {', '.join(missing)}")
+                    if extra:
+                        details.append(f"campos no reconocidos: {', '.join(extra)}")
+                    st.error("El CSV no coincide con el esquema del modelo: " + "; ".join(details))
+                elif frame.empty:
+                    st.error("El CSV no contiene transacciones.")
+                elif len(frame) > MAX_FRAUD_TRANSACTIONS:
+                    st.error(
+                        f"El archivo contiene {len(frame)} filas; el límite es "
+                        f"{MAX_FRAUD_TRANSACTIONS} por análisis."
+                    )
+                elif st.button("Analizar transacciones", key="run_fraud_detection"):
+                    try:
+                        transactions = frame.loc[:, features].to_dict(orient="records")
+                        with st.spinner(
+                            "Clasificando y explicando las transacciones..."
+                        ):
+                            st.session_state["fraud_detection_result"] = asyncio.run(
+                                service.detect_fraud(transactions)
+                            )
+                    except (OSError, RuntimeError, ValueError) as error:
+                        st.error(f"No se pudo analizar el archivo: {error}")
+            except (OSError, ValueError) as error:
+                st.error(f"No se pudo leer el CSV: {error}")
 
-        with st.chat_message("assistant"):
-            with st.spinner("Analizando tu consulta y preparando la respuesta..."):
-                try:
-                    prior_messages = st.session_state.obsagent_messages[:-1][-8:]
-                    if prior_messages:
-                        history = "\n".join(
-                            f'{("Usuario" if message["role"] == "user" else "Asistente")}: '
-                            f'{message["content"]}'
-                            for message in prior_messages
-                        )
-                        request = (
-                            "Conversación hasta ahora:\n"
-                            f"{history}\n\n"
-                            f"Última consulta del usuario: {prompt}"
-                        )
-                    else:
-                        request = prompt
-                    result = asyncio.run(service.query(request))
-                    answer = display_answer(result["final_answer"])
-                    if not answer:
-                        st.warning("El agente no generó una respuesta.")
-                    else:
-                        st.markdown(answer)
-                        st.session_state.obsagent_messages.append(
-                            {"role": "assistant", "content": answer}
-                        )
-                except (
-                    RuntimeError,
-                    ValueError,
-                    KeyError,
-                    requests.exceptions.RequestException,
-                ) as error:
-                    show_error(error)
+        fraud_result = st.session_state.get("fraud_detection_result")
+        if fraud_result:
+            st.warning(fraud_result["aviso"])
+            interpretation = fraud_result.get("interpretation")
+            if isinstance(interpretation, str) and interpretation.strip():
+                st.info(interpretation)
+            st.dataframe(
+                [{
+                    "Transacción": row["transaccion"],
+                    "Clasificación": {
+                        "Fraudulent": "Fraudulenta",
+                        "Suspicious": "Sospechosa",
+                        "Legitimate": "Legítima",
+                    }.get(row["risk_level"], row["risk_level"]),
+                    "Puntuación del modelo": row["fraud_probability"],
+                    "Umbral": row["threshold"],
+                    "Indicadores adicionales": "; ".join(row["risk_reasons"]),
+                } for row in fraud_result["resultados"]],
+                hide_index=True,
+                alt="Clasificaciones de transacciones del modelo C4.5",
+            )
+            for row in fraud_result["resultados"]:
+                with st.expander(f"Explicación de la transacción {row['transaccion']}"):
+                    st.code(row["explanation"])
+            render_conversation(
+                service,
+                "fraud_messages",
+                dashboard_context=fraud_result,
+                source_path="deteccion_c45",
+                widget_prefix="fraud_",
+            )
 
 with dashboard_tab:
-    with st.container(border=True):
-        st.markdown("#### Filtros de Cartera")
-        f_col1, f_col2, f_col3, f_col4 = st.columns([2.1, 1.1, 1.1, 1.3])
-        with f_col1:
-            selected_metric = st.selectbox(
-                "Indicador",
-                options=list(KPI_LABELS),
-                format_func=lambda metric: KPI_LABELS[metric],
-            )
-        with f_col2:
-            vintage_input = st.number_input(
-                "Cosecha (0 = todas)",
-                min_value=0,
-                max_value=999999,
-                value=0,
-                step=1,
-            )
-        with f_col3:
-            mob_input = st.number_input(
-                "Mes en libros (0 = todos)",
-                min_value=0,
-                max_value=999,
-                value=0,
-                step=1,
-            )
-        with f_col4:
-            descending = st.selectbox(
-                "Orden de cosechas",
-                options=[True, False],
-                format_func=lambda highest_first: (
-                    "Mayor a menor" if highest_first else "Menor a mayor"
-                ),
-            )
-
-    vintage = int(vintage_input) or None
-    mob = int(mob_input) or None
-    is_monetary = selected_metric in NON_PERCENTAGE_METRICS
-
-    try:
-        kpi_result = asyncio.run(
-            service.query_kpi(
-                selected_metric,
-                vintage=vintage,
-                mob=mob,
-            )
+    st.subheader("Resumen de cartera", icon=":material/monitoring:")
+    st.caption("Selecciona un indicador y explora su distribución por cosecha.")
+    if dashboard_tab.open:
+        st.button(
+            "Abrir detector de fraude",
+            key="dashboard_fraud_detection",
+            on_click=select_view,
+            args=("Detección de fraude",),
+            help="Abrir el detector de transacciones C4.5.",
         )
-        value = kpi_result["value"]
-        accounts = kpi_result["measures"]["accounts"]
+        try:
+            dashboard_snapshot = load_dashboard_snapshot(chroma_path)
+            cohorts = dashboard_snapshot["cohorts"]
+            if not cohorts:
+                st.info("No hay datos agregados disponibles para el panel.")
+                st.stop()
 
-        secondary_metric = (
-            KPIType.OPERATING_MARGIN_RATE.value
-            if selected_metric != KPIType.OPERATING_MARGIN_RATE.value
-            else KPIType.DELINQUENCY_RATE.value
-        )
-        secondary_result = asyncio.run(
-            service.query_kpi(
-                secondary_metric,
-                vintage=vintage,
-                mob=mob,
-            )
-        )
-        secondary_value = secondary_result["value"]
-
-        rankings = asyncio.run(
-            service.get_vintage_ranking(
-                sort_metric=selected_metric,
-                descending=descending,
-                top_n=12,
-            )
-        )
-
-        valid_rankings = [
-            r for r in rankings if r["metrics"].get(selected_metric) is not None
-        ]
-        avg_val = (
-            sum(r["metrics"][selected_metric] for r in valid_rankings) / len(valid_rankings)
-            if valid_rankings
-            else None
-        )
-
-        vintage_label = f"Cosecha {vintage}" if vintage is not None else "Todas las cosechas"
-        mob_label = f"Mes {mob}" if mob is not None else "Todos los meses"
-
-        m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-        with m_col1:
-            st.markdown(
-                f"""
-                <div class="bnx-stat-card">
-                    <div class="bnx-stat-label">{KPI_LABELS[selected_metric]}</div>
-                    <div class="bnx-stat-val">{display_metric(value, selected_metric)}</div>
-                    <div class="bnx-stat-foot">{vintage_label} · {mob_label}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with m_col2:
-            st.markdown(
-                f"""
-                <div class="bnx-stat-card bnx-stat-card--teal">
-                    <div class="bnx-stat-label">{KPI_LABELS[secondary_metric]}</div>
-                    <div class="bnx-stat-val">{display_metric(secondary_value, secondary_metric)}</div>
-                    <div class="bnx-stat-foot">Indicador complementario</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with m_col3:
-            st.markdown(
-                f"""
-                <div class="bnx-stat-card bnx-stat-card--navy">
-                    <div class="bnx-stat-label">Cuentas analizadas</div>
-                    <div class="bnx-stat-val">{accounts:,.0f}</div>
-                    <div class="bnx-stat-foot">Bajo filtro activo</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with m_col4:
-            st.markdown(
-                f"""
-                <div class="bnx-stat-card bnx-stat-card--teal">
-                    <div class="bnx-stat-label">Promedio grupo mostrado</div>
-                    <div class="bnx-stat-val">{display_metric(avg_val, selected_metric)}</div>
-                    <div class="bnx-stat-foot">Primeras {len(valid_rankings)} cosechas</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-        st.write("")
-
-        if not valid_rankings:
-            st.info("No hay resultados de cosechas para este indicador.")
-        else:
-            df_chart = pd.DataFrame(
-                [
-                    {
-                        "Cosecha": str(row["vintage"]),
-                        "Valor_Raw": float(row["metrics"][selected_metric]),
-                        "Valor_Plot": float(
-                            row["metrics"][selected_metric]
-                            if is_monetary
-                            else row["metrics"][selected_metric] * 100
-                        ),
-                        "Valor_Fmt": display_metric(
-                            row["metrics"][selected_metric], selected_metric
-                        ),
-                        "Cuentas": int(row["measures"]["accounts"]),
-                        "Morosidad": float(
-                            row["metrics"].get(KPIType.DELINQUENCY_RATE.value) or 0.0
-                        ) * 100,
-                        "Margen_Rate": float(
-                            row["metrics"].get(KPIType.OPERATING_MARGIN_RATE.value) or 0.0
-                        ) * 100,
-                        "Utilizacion": float(
-                            row["metrics"].get(KPIType.UTILIZATION_RATE.value) or 0.0
-                        ) * 100,
-                    }
-                    for row in valid_rankings
-                ]
-            )
-
-            sort_order = df_chart["Cosecha"].tolist()
-            chronological_order = sorted(sort_order)
-            y_axis_title = (
-                f"{KPI_LABELS[selected_metric]} ($)"
-                if is_monetary
-                else f"{KPI_LABELS[selected_metric]} (%)"
-            )
-
-            row1_left, row1_right = st.columns([1.45, 1])
-
-            with row1_left:
-                with st.container(border=True):
-                    st.markdown(f"#### Evolución de {KPI_LABELS[selected_metric]}")
-                    st.caption("Trayectoria por cosecha (todos los meses en libros) frente al umbral promedio")
-
-                    line_base = alt.Chart(df_chart).encode(
-                        x=alt.X(
-                            "Cosecha:N",
-                            sort=chronological_order,
-                            title="Cosecha",
-                            axis=alt.Axis(labelAngle=0, labelColor="#5C6F7E", titleColor="#5C6F7E"),
-                        ),
-                        y=alt.Y(
-                            "Valor_Plot:Q",
-                            title=y_axis_title,
-                            axis=alt.Axis(grid=True, gridColor="#EDF2F5", labelColor="#5C6F7E", titleColor="#5C6F7E"),
-                        ),
-                        tooltip=[
-                            alt.Tooltip("Cosecha:N", title="Cosecha"),
-                            alt.Tooltip("Valor_Fmt:N", title=KPI_LABELS[selected_metric]),
-                            alt.Tooltip("Cuentas:Q", title="Cuentas", format=",.0f"),
-                        ],
-                    )
-
-                    area = line_base.mark_area(
-                        line={"color": "#18B9AA", "width": 3},
-                        color=alt.Gradient(
-                            gradient="linear",
-                            stops=[
-                                alt.GradientStop(color="rgba(24, 185, 170, 0.28)", offset=0),
-                                alt.GradientStop(color="rgba(24, 185, 170, 0.01)", offset=1),
-                            ],
-                            x1=1,
-                            x2=1,
-                            y1=1,
-                            y2=0,
-                        ),
-                    )
-
-                    points = line_base.mark_circle(size=75, opacity=1).encode(
-                        color=alt.condition(
-                            alt.datum.Cosecha == str(vintage),
-                            alt.value("#E6003C"),
-                            alt.value("#18B9AA"),
+            segment_filters: dict[str, str] = {}
+            dimensions = dashboard_snapshot["dimensions"]
+            with st.container(border=True):
+                st.markdown("#### :material/tune: Segmentos")
+                st.caption("Elige producto, canal o estrategia para acotar la vista.")
+                segment_columns = st.columns(3)
+                for column, (name, label) in zip(segment_columns, (
+                    ("product", "Producto"), ("channel", "Canal"), ("strategy", "Estrategia"),
+                )):
+                    with column:
+                        selected = st.selectbox(
+                            label, options=[None, *dimensions[name]],
+                            format_func=lambda value: "Todos" if value is None else value,
+                            key=f"dashboard_segment_{name}",
                         )
-                    )
-
-                    mean_rule = (
-                        alt.Chart(df_chart)
-                        .mark_rule(color="#E6003C", strokeDash=[5, 4], size=1.8)
-                        .encode(y="mean(Valor_Plot):Q")
-                    )
-
-                    trend_chart = (
-                        (area + mean_rule + points)
-                        .properties(height=320, background="#FFFFFF")
-                        .configure_view(strokeWidth=0, fill="#FFFFFF")
-                        .configure_axis(domainColor="#DCE3E8")
-                    )
-                    st.altair_chart(trend_chart, use_container_width=True)
-                    st.caption("La línea punteada roja representa el umbral promedio del grupo mostrado.")
-
-            with row1_right:
-                with st.container(border=True):
-                    st.markdown("#### Clasificación por Cosecha")
-                    st.caption(f"Comparativa ordenada ({'mayor a menor' if descending else 'menor a mayor'})")
-
-                    bar_base = alt.Chart(df_chart).encode(
-                        y=alt.Y(
-                            "Cosecha:N",
-                            sort=sort_order,
-                            title=None,
-                            axis=alt.Axis(labelColor="#0B2030", labelFontWeight="bold"),
-                        ),
-                        x=alt.X(
-                            "Valor_Plot:Q",
-                            title=y_axis_title,
-                            axis=alt.Axis(grid=True, gridColor="#EDF2F5", labelColor="#5C6F7E"),
-                        ),
-                        tooltip=[
-                            alt.Tooltip("Cosecha:N", title="Cosecha"),
-                            alt.Tooltip("Valor_Fmt:N", title=KPI_LABELS[selected_metric]),
-                            alt.Tooltip("Cuentas:Q", title="Cuentas", format=",.0f"),
-                        ],
-                    )
-
-                    hbar = bar_base.mark_bar(cornerRadiusEnd=5, height=16).encode(
-                        color=alt.condition(
-                            alt.datum.Cosecha == str(vintage),
-                            alt.value("#E6003C"),
-                            alt.value("#0B2030"),
-                        )
-                    )
-
-                    bar_text = bar_base.mark_text(
-                        align="left",
-                        baseline="middle",
-                        dx=6,
-                        fontSize=11,
-                        fontWeight="bold",
-                        color="#0B2030",
-                    ).encode(text="Valor_Fmt:N")
-
-                    rank_chart = (
-                        (hbar + bar_text)
-                        .properties(height=320, background="#FFFFFF")
-                        .configure_view(strokeWidth=0, fill="#FFFFFF")
-                        .configure_axis(domainColor="#DCE3E8")
-                    )
-                    st.altair_chart(rank_chart, use_container_width=True)
-
-            st.write("")
-
-            row2_left, row2_right = st.columns([1.15, 1.35])
-
-            with row2_left:
-                with st.container(border=True):
-                    st.markdown("#### Matriz Riesgo frente a Rentabilidad por Cosecha")
-                    st.caption("Relación entre tasa de morosidad, tasa de margen operativo y tamaño de cartera")
-
-                    scatter = (
-                        alt.Chart(df_chart)
-                        .mark_circle(opacity=0.88, stroke="#071522", strokeWidth=1.2)
-                        .encode(
-                            x=alt.X(
-                                "Morosidad:Q",
-                                title="Tasa de morosidad (%)",
-                                axis=alt.Axis(grid=True, gridColor="#EDF2F5", labelColor="#5C6F7E", titleColor="#5C6F7E"),
-                            ),
-                            y=alt.Y(
-                                "Margen_Rate:Q",
-                                title="Tasa de margen operativo (%)",
-                                axis=alt.Axis(grid=True, gridColor="#EDF2F5", labelColor="#5C6F7E", titleColor="#5C6F7E"),
-                            ),
-                            size=alt.Size(
-                                "Cuentas:Q",
-                                scale=alt.Scale(range=[120, 950]),
-                                legend=None,
-                            ),
-                            color=alt.condition(
-                                alt.datum.Cosecha == str(vintage),
-                                alt.value("#E6003C"),
-                                alt.value("#18B9AA"),
-                            ),
-                            tooltip=[
-                                alt.Tooltip("Cosecha:N", title="Cosecha"),
-                                alt.Tooltip("Morosidad:Q", title="Morosidad (%)", format=".2f"),
-                                alt.Tooltip("Margen_Rate:Q", title="Margen operativo (%)", format=".2f"),
-                                alt.Tooltip("Utilizacion:Q", title="Utilización (%)", format=".2f"),
-                                alt.Tooltip("Cuentas:Q", title="Cuentas", format=",.0f"),
-                            ],
-                        )
-                    )
-
-                    scatter_labels = (
-                        alt.Chart(df_chart)
-                        .mark_text(dy=-12, fontSize=10, fontWeight="bold", color="#0B2030")
-                        .encode(
-                            x="Morosidad:Q",
-                            y="Margen_Rate:Q",
-                            text="Cosecha:N",
-                        )
-                    )
-
-                    matrix_chart = (
-                        (scatter + scatter_labels)
-                        .properties(height=275, background="#FFFFFF")
-                        .configure_view(strokeWidth=0, fill="#FFFFFF")
-                        .configure_axis(domainColor="#DCE3E8")
-                    )
-                    st.altair_chart(matrix_chart, use_container_width=True)
-
-            with row2_right:
-                with st.container(border=True):
-                    st.markdown("#### Hallazgos Prioritarios")
-                    st.caption("Síntesis automática sobre las cosechas evaluadas")
-
-                    top_row = df_chart.iloc[0]
-                    bottom_row = df_chart.iloc[-1]
-
-                    st.markdown(
-                        f"""
-                        <div class="bnx-insight bnx-insight--alert">
-                            <div class="bnx-insight-head">
-                                <span class="bnx-insight-title">Extremo superior en cosecha {top_row['Cosecha']}</span>
-                                <span class="bnx-pill-high">PRIORIDAD</span>
-                            </div>
-                            <div class="bnx-insight-body">
-                                Registra un nivel de <strong>{top_row['Valor_Fmt']}</strong> sobre un volumen de <strong>{top_row['Cuentas']:,}</strong> cuentas analizadas.
-                            </div>
-                        </div>
-                        <div class="bnx-insight bnx-insight--positive">
-                            <div class="bnx-insight-head">
-                                <span class="bnx-insight-title">Referencia en cosecha {bottom_row['Cosecha']}</span>
-                                <span class="bnx-pill-pos">REFERENCIA</span>
-                            </div>
-                            <div class="bnx-insight-body">
-                                Presenta un valor de <strong>{bottom_row['Valor_Fmt']}</strong> con <strong>{bottom_row['Cuentas']:,}</strong> cuentas en el segmento.
-                            </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
+                    if selected is not None:
+                        segment_filters[name] = selected
+            if segment_filters:
+                cohorts = load_dashboard_cohorts(chroma_path, tuple(sorted(segment_filters.items())))
+                if not cohorts:
+                    st.warning("No hay datos para la combinación de segmentos seleccionada.")
+                    st.stop()
 
             with st.container(border=True):
-                st.markdown("#### Detalle Tabular de Cosechas")
-                max_plot = float(df_chart["Valor_Plot"].max()) if not df_chart.empty else 1.0
-                table_df = pd.DataFrame(
-                    [
-                        {
-                            "Cosecha": str(row["vintage"]),
-                            KPI_LABELS[selected_metric]: display_metric(
-                                row["metrics"][selected_metric], selected_metric
-                            ),
-                            "Nivel": float(
-                                row["metrics"][selected_metric]
-                                if is_monetary
-                                else row["metrics"][selected_metric] * 100
-                            ),
-                            "Morosidad": f'{(row["metrics"].get(KPIType.DELINQUENCY_RATE.value) or 0.0):.2%}',
-                            "Margen Op.": f'{(row["metrics"].get(KPIType.OPERATING_MARGIN_RATE.value) or 0.0):.2%}',
-                            "Utilización": f'{(row["metrics"].get(KPIType.UTILIZATION_RATE.value) or 0.0):.2%}',
-                            "Cuentas": int(row["measures"]["accounts"]),
-                        }
-                        for row in valid_rankings
-                    ]
-                )
-                st.dataframe(
-                    table_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "Cosecha": st.column_config.TextColumn("Cosecha", width="small"),
-                        KPI_LABELS[selected_metric]: st.column_config.TextColumn(
-                            KPI_LABELS[selected_metric], width="medium"
+                st.markdown("#### :material/filter_alt: Ajusta la vista")
+                left, right = st.columns(2)
+                with left:
+                    selected_metric = st.selectbox(
+                        "Indicador",
+                        options=list(KPI_LABELS),
+                        format_func=lambda metric: KPI_LABELS[metric],
+                        key="dashboard_metric",
+                    )
+                    vintage = st.selectbox(
+                        "Cosecha",
+                        options=[None, *sorted({row["vintage"] for row in cohorts})],
+                        format_func=lambda value: "Todas" if value is None else str(value),
+                        key="dashboard_vintage",
+                    )
+                with right:
+                    mob = st.selectbox(
+                        "Mes en libros (MOB)",
+                        options=[
+                            None,
+                            *sorted({
+                                row["mob"] for row in cohorts
+                                if vintage is None or row["vintage"] == vintage
+                            }),
+                        ],
+                        format_func=lambda value: "Todos" if value is None else str(value),
+                        key="dashboard_mob",
+                    )
+                    descending = st.selectbox(
+                        "Orden de cosechas",
+                        options=[True, False],
+                        format_func=lambda highest_first: (
+                            "Mayor a menor" if highest_first else "Menor a mayor"
                         ),
-                        "Nivel": st.column_config.ProgressColumn(
-                            "Distribución",
-                            min_value=0.0,
-                            max_value=max(max_plot, 0.01),
-                            format="%.2f",
-                        ),
-                        "Morosidad": st.column_config.TextColumn("Morosidad", width="small"),
-                        "Margen Op.": st.column_config.TextColumn("Margen Op.", width="small"),
-                        "Utilización": st.column_config.TextColumn("Utilización", width="small"),
-                        "Cuentas": st.column_config.NumberColumn("Cuentas", format="%,d"),
-                    },
+                        key="dashboard_order",
+                    )
+
+            selected_rows = [
+                row for row in cohorts
+                if (vintage is None or row["vintage"] == vintage)
+                and (mob is None or row["mob"] == mob)
+            ]
+            kpi_result = combine_cohort_summaries(selected_rows)
+            value = kpi_result["metrics"][selected_metric]
+            accounts = kpi_result["measures"]["accounts"]
+            st.markdown("#### Cartera seleccionada")
+            st.caption(
+                f"Cosecha: {vintage if vintage is not None else 'todas'} "
+                f"| Mes en libros (MOB): {mob if mob is not None else 'todos'}"
+            )
+            kpi_column, account_column = st.columns(2)
+            with kpi_column:
+                with st.container(border=True, height="stretch"):
+                    st.metric(
+                        KPI_LABELS[selected_metric],
+                        display_metric(value, selected_metric),
+                    )
+            with account_column:
+                with st.container(border=True, height="stretch"):
+                    st.metric("Cuentas analizadas", f"{accounts:,.0f}")
+            if mob is None:
+                st.caption(
+                    "Las cuentas se suman entre meses en libros; no representan "
+                    "necesariamente cuentas únicas."
                 )
 
-    except (
-        RuntimeError,
-        ValueError,
-        KeyError,
-        requests.exceptions.RequestException,
-    ) as error:
-        show_error(error)
+            coverage_gaps = []
+            for cohort_vintage in sorted({row["vintage"] for row in cohorts}):
+                observed = sorted({row["mob"] for row in cohorts if row["vintage"] == cohort_vintage})
+                if any(right - left > 1 for left, right in zip(observed, observed[1:])):
+                    coverage_gaps.append(cohort_vintage)
+            if coverage_gaps:
+                st.warning(f"Cosechas con meses intermedios faltantes: {', '.join(map(str, coverage_gaps[:10]))}.")
+            minimum = None
+            with st.expander("Calidad y cobertura de datos"):
+                st.caption(
+                    "La cobertura compara los meses intermedios observados por cosecha "
+                    "dentro del segmento seleccionado; no identifica periodos faltantes fuera de ese rango."
+                )
+                if not coverage_gaps:
+                    st.caption("No se encontraron huecos intermedios en los meses observados.")
+                if st.checkbox("Definir mínimo de cuentas por cosecha", key="dashboard_minimum_enabled"):
+                    minimum = st.number_input("Mínimo de cuentas por cosecha", min_value=1, value=1, step=1, key="dashboard_minimum")
+                    if mob is None:
+                        st.info("Selecciona un MOB para evaluar el mínimo: sumar meses no representa cuentas únicas.")
+                st.caption(
+                    "La revisión del CSV es manual y puede tardar. No verifica que el archivo coincida con los agregados."
+                )
+                if st.button("Revisar calidad del CSV local", key="dashboard_validate_csv"):
+                    with st.spinner("Revisando el CSV local..."):
+                        try:
+                            st.session_state["dashboard_csv_quality"] = validate_local_csv()
+                        except ValueError as error:
+                            st.session_state.pop("dashboard_csv_quality", None)
+                            st.error(str(error))
+                if quality := st.session_state.get("dashboard_csv_quality"):
+                    st.caption(
+                        f"CSV: {quality['filas']:,} filas; {quality['filas_rechazadas']:,} rechazadas; "
+                        f"{quality['duplicados_exactos']:,} duplicados exactos; "
+                        f"{quality['cosechas_con_huecos_internos']:,} cosechas con huecos."
+                    )
+                    if quality["status"] != "checks_completed":
+                        st.warning("La revisión del CSV encontró incidencias; consulta el detalle.")
+                    st.json(display_value(quality))
+            small_cohorts = []
+            if minimum is not None and mob is not None:
+                small_cohorts = [
+                    row for row in selected_rows if row["measures"]["accounts"] < minimum
+                ]
+                if small_cohorts:
+                    details = ", ".join(
+                        f'{row["vintage"]}: {row["measures"]["accounts"]:,.0f}'
+                        for row in small_cohorts[:10]
+                    )
+                    st.warning(
+                        f"Cosechas por debajo del mínimo configurado ({minimum:,} cuentas) "
+                        f"en MOB {mob}: {details}. Se muestran hasta 10."
+                    )
+
+            st.markdown("#### Evolución por mes en libros")
+            st.caption(
+                "Se muestran todos los meses disponibles para la cosecha seleccionada; "
+                "el filtro MOB solo afecta a los indicadores de arriba. Si seleccionas "
+                "todas las cosechas, cada línea representa una cosecha."
+            )
+            evolution_rows = [
+                row for row in cohorts
+                if vintage is None or row["vintage"] == vintage
+            ]
+            chart_data = [
+                {
+                    "MOB": row["mob"],
+                    "Cosecha": str(row["vintage"]),
+                    "Indicador": (
+                        None if row["metrics"][selected_metric] is None
+                        else row["metrics"][selected_metric]
+                        * (1 if selected_metric in NON_PERCENTAGE_METRICS else 100)
+                    ),
+                    "Cuentas": row["measures"]["accounts"],
+                }
+                for row in evolution_rows
+            ]
+            data = alt.InlineData(values=chart_data)
+            x = alt.X("MOB:Q", title="Mes en libros (MOB)", axis=alt.Axis(format="d"))
+            color = alt.Color("Cosecha:N", title="Cosecha")
+            left_chart, right_chart = st.columns(2)
+            with left_chart:
+                st.markdown(f"##### {KPI_LABELS[selected_metric]} por MOB")
+                if any(row["Indicador"] is not None for row in chart_data):
+                    unit = (
+                        KPI_LABELS[selected_metric]
+                        if selected_metric in NON_PERCENTAGE_METRICS
+                        else f"{KPI_LABELS[selected_metric]} (puntos porcentuales)"
+                    )
+                    chart = alt.Chart(data, mark=alt.MarkDef(type="line", point=True)).encode(
+                        x=x,
+                        y=alt.Y("Indicador:Q", title=unit),
+                        color=color,
+                        tooltip=["Cosecha:N", "MOB:Q", "Indicador:Q"],
+                    )
+                    st.altair_chart(
+                        chart,
+                        width="stretch",
+                        alt=f"{KPI_LABELS[selected_metric]} por mes en libros y cosecha",
+                    )
+                else:
+                    st.info("Este indicador no tiene valores para las cosechas seleccionadas.")
+            with right_chart:
+                st.markdown("##### Cuentas por MOB")
+                chart = alt.Chart(data, mark=alt.MarkDef(type="line", point=True)).encode(
+                    x=x,
+                    y=alt.Y("Cuentas:Q", title="Cuentas"),
+                    color=color,
+                    tooltip=["Cosecha:N", "MOB:Q", "Cuentas:Q"],
+                )
+                st.altair_chart(
+                    chart,
+                    width="stretch",
+                    alt="Cuentas por mes en libros y cosecha",
+                )
+                st.caption("Las cuentas son observaciones por mes, no cuentas únicas acumuladas.")
+
+            st.markdown("#### Comparar cosechas")
+            comparison_vintages = st.multiselect(
+                "Cosechas a comparar",
+                options=sorted({row["vintage"] for row in cohorts}),
+                key="dashboard_comparison_vintages",
+                help="Selecciona al menos dos cosechas; la primera es la referencia.",
+            )
+            comparison_context: dict[str, Any] | None = None
+            if len(comparison_vintages) >= 2:
+                mobs_by_vintage = [
+                    {row["mob"] for row in cohorts if row["vintage"] == cohort_vintage}
+                    for cohort_vintage in comparison_vintages
+                ]
+                common_mobs = sorted(set.intersection(*mobs_by_vintage))
+                if not common_mobs:
+                    st.warning("Las cosechas seleccionadas no tienen meses en libros en común.")
+                else:
+                    default_mob = mob if mob in common_mobs else common_mobs[-1]
+                    comparison_mob = st.selectbox(
+                        "Mes en libros común",
+                        common_mobs, index=common_mobs.index(default_mob),
+                        key="dashboard_comparison_mob",
+                    )
+                    comparison_rows = [
+                        next(row for row in cohorts if row["vintage"] == cohort_vintage and row["mob"] == comparison_mob)
+                        for cohort_vintage in comparison_vintages
+                    ]
+                    reference = comparison_rows[0]["metrics"][selected_metric]
+                    comparisons = []
+                    for row in comparison_rows:
+                        metric_value = row["metrics"][selected_metric]
+                        delta = None if metric_value is None or reference is None else metric_value - reference
+                        comparisons.append({
+                            "cosecha": row["vintage"], "valor": metric_value,
+                            "diferencia": delta, "cuentas": row["measures"]["accounts"],
+                        })
+                    delta_label = (
+                        "Diferencia respecto a referencia"
+                        if selected_metric in NON_PERCENTAGE_METRICS
+                        else "Diferencia respecto a referencia (puntos porcentuales)"
+                    )
+                    st.caption(
+                        f"Referencia: cosecha {comparison_vintages[0]}. Todas las filas usan "
+                        f"el MOB {comparison_mob} y los filtros de segmento seleccionados."
+                    )
+                    st.dataframe(
+                        [{
+                            "Cosecha": row["cosecha"],
+                            KPI_LABELS[selected_metric]: display_metric(row["valor"], selected_metric),
+                            delta_label: (
+                                "No disponible" if row["diferencia"] is None
+                                else f'{row["diferencia"] * (1 if selected_metric in NON_PERCENTAGE_METRICS else 100):+.2f}'
+                            ),
+                            "Cuentas": row["cuentas"],
+                        } for row in comparisons],
+                        hide_index=True,
+                        alt="Comparación de cosechas en el mismo mes en libros",
+                    )
+                    comparison_curve = [
+                        {
+                            "Mes en libros": row["mob"], "Cosecha": str(row["vintage"]),
+                            "Indicador": (
+                                None if row["metrics"][selected_metric] is None
+                                else row["metrics"][selected_metric] * (
+                                    1 if selected_metric in NON_PERCENTAGE_METRICS else 100
+                                )
+                            ),
+                        }
+                        for row in cohorts
+                        if row["vintage"] in comparison_vintages
+                    ]
+                    if any(row["Indicador"] is not None for row in comparison_curve):
+                        st.line_chart(
+                            comparison_curve, x="Mes en libros", y="Indicador", color="Cosecha",
+                            alt="Evolución del indicador para las cosechas seleccionadas",
+                        )
+                    comparison_context = {
+                        "mes_en_libros": comparison_mob, "referencia": comparison_vintages[0],
+                        "resultados": comparisons,
+                        "alcance": "Mismo MOB y segmentos seleccionados; la gráfica usa todos los MOB disponibles.",
+                    }
+
+            rankings = [
+                {
+                    "vintage": cohort_vintage,
+                    **combine_cohort_summaries([
+                        row for row in cohorts if row["vintage"] == cohort_vintage
+                    ]),
+                }
+                for cohort_vintage in sorted({row["vintage"] for row in cohorts})
+            ]
+            rankings = sorted(
+                (row for row in rankings if row["metrics"][selected_metric] is not None),
+                key=lambda row: row["metrics"][selected_metric],
+                reverse=descending,
+            )[:10]
+            try:
+                dashboard_excel = build_dashboard_excel(
+                    KPI_LABELS[selected_metric], value, accounts, vintage, mob,
+                    evolution_rows, rankings, selected_metric,
+                    selected_metric not in NON_PERCENTAGE_METRICS, segment_filters,
+                )
+                st.download_button(
+                    "Descargar Excel del panel",
+                    data=dashboard_excel,
+                    file_name="obsagent-panel.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dashboard_excel",
+                    on_click="ignore",
+                    help="No incluye la comparación interactiva de cosechas.",
+                )
+            except ValueError as error:
+                st.error(f"No se pudo preparar el Excel del panel: {error}")
+            st.markdown("#### Clasificación de cosechas")
+            st.caption(
+                "Las 10 principales cosechas en todos los meses en libros. Los filtros "
+                "de cosecha y MOB no afectan a esta clasificación; los de segmento sí."
+            )
+            if not rankings:
+                st.info("No hay resultados de cosechas para este indicador.")
+            else:
+                table_rows = [
+                    {
+                        "Cosecha": row["vintage"],
+                        KPI_LABELS[selected_metric]: display_metric(
+                            row["metrics"][selected_metric], selected_metric
+                        ),
+                        "Cuentas": f'{row["measures"]["accounts"]:,.0f}',
+                    }
+                    for row in rankings
+                ]
+                st.dataframe(table_rows, width="stretch", hide_index=True)
+
+                chart_values = [
+                    {
+                        "Cosecha": str(row["vintage"]),
+                        KPI_LABELS[selected_metric]: (
+                            row["metrics"][selected_metric]
+                            if selected_metric in NON_PERCENTAGE_METRICS
+                            else row["metrics"][selected_metric] * 100
+                        ),
+                    }
+                    for row in rankings
+                    if row["metrics"][selected_metric] is not None
+                ]
+                if chart_values:
+                    st.markdown(f"##### {KPI_LABELS[selected_metric]} por cosecha")
+                    st.bar_chart(
+                        chart_values,
+                        x="Cosecha",
+                        y=KPI_LABELS[selected_metric],
+                        color="#005A9C",
+                        alt=f'{KPI_LABELS[selected_metric]} por cosecha',
+                    )
+                    st.caption(
+                        "Los indicadores porcentuales se muestran en puntos porcentuales; "
+                        "los monetarios conservan sus unidades originales."
+                    )
+            dashboard_context = {
+                "indicador": KPI_LABELS[selected_metric],
+                "metric": selected_metric,
+                "segmentos": segment_filters,
+                "comparacion": comparison_context,
+                "calidad": {
+                    "cosechas_con_huecos_internos": coverage_gaps[:10],
+                    "total_cosechas_con_huecos": len(coverage_gaps),
+                    "minimo_de_cuentas": minimum,
+                    "mes_en_libros": mob,
+                    "cosechas_bajo_minimo": [
+                        {"cosecha": row["vintage"], "cuentas": row["measures"]["accounts"]}
+                        for row in small_cohorts[:10]
+                    ],
+                    "total_cosechas_bajo_minimo": len(small_cohorts),
+                    "alcance": "Huecos dentro de los meses observados del segmento; mínimo solo con MOB seleccionado.",
+                    "revision_csv": (
+                        {
+                            "estado": quality["status"], "filas": quality["filas"],
+                            "filas_rechazadas": quality["filas_rechazadas"],
+                            "duplicados_exactos": quality["duplicados_exactos"],
+                            "cosechas_con_huecos_internos": quality["cosechas_con_huecos_internos"],
+                            "alcance": "CSV local completo, sin validar correspondencia con los agregados.",
+                        }
+                        if quality else None
+                    ),
+                },
+                "unidad": "valor monetario" if selected_metric in NON_PERCENTAGE_METRICS else "proporción (1 = 100%)",
+                "resumen": {
+                    "cosecha": vintage,
+                    "mes_en_libros": mob,
+                    "valor": value,
+                    "cuentas": accounts,
+                    "alcance": "Cosecha y MOB seleccionados; null significa todos. Las cuentas entre meses no son necesariamente únicas.",
+                },
+                "evolucion": {
+                    "cosecha": vintage,
+                    "alcance": "Todos los MOB de la cosecha seleccionada, o de todas si es null; el filtro MOB no aplica. Consultar los puntos mediante herramientas.",
+                },
+                "clasificacion": {
+                    "orden": "mayor a menor" if descending else "menor a mayor",
+                    "alcance": "Hasta 10 cosechas; todos los MOB y cosechas, sin aplicar los filtros seleccionados de cosecha y MOB; sí aplican los filtros de segmento.",
+                    "resultados": [
+                        {"cosecha": row["vintage"], "valor": row["metrics"][selected_metric],
+                         "cuentas": row["measures"]["accounts"]}
+                        for row in rankings
+                    ],
+                },
+            }
+            st.markdown("#### Pregúntale a ObsAgent sobre esta vista")
+            st.caption(
+                "Se envían al servidor Ollama configurado los filtros, el indicador, "
+                "la comparación, la clasificación y los avisos visibles. La evolución completa se consulta con "
+                "herramientas cuando sea necesaria."
+            )
+            render_conversation(
+                service, "dashboard_messages", dashboard_context=dashboard_context, source_path=chroma_path
+            )
+        except (
+            RuntimeError,
+            ValueError,
+            KeyError,
+            requests.exceptions.RequestException,
+        ) as error:
+            show_error(error)

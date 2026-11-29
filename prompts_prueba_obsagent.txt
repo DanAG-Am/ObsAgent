@@ -1,0 +1,207 @@
+PROMPTS ACOTADOS PARA PROBAR OBSAGENT
+
+Los valores 202401, 202402 y MOB 0, 1, 2 y 6 existen en el CSV local
+revisado. Si la base del servidor es distinta, selecciona valores disponibles
+en el panel de cartera y sustituyelos. Cada prueba es independiente.
+
+Cada solicitud pasa primero por el Orchestrator (modelo Ollama), que decide
+si hace falta investigar. Si se requiere evidencia, el Researcher usa sus
+herramientas; el Builder redacta la respuesta. Cada agente puede usar su propio
+modelo, configurado con OLLAMA_MODEL_ORCHESTRATOR, OLLAMA_MODEL_RESEARCHER,
+OLLAMA_MODEL_BUILDER y OLLAMA_MODEL_FRAUD. Fraud mantiene C4.5 como clasificador
+y usa Ollama para explicar sus predicciones.
+
+Comprueba que la respuesta use el indicador, periodo y filtros solicitados.
+El Researcher puede omitir herramientas cuando la respuesta no requiere datos.
+Al probar fraude, no presentes una prediccion C4.5 como confirmacion de fraude.
+
+1. SALUDO
+Hola. Explica brevemente que puedes hacer.
+
+2. KPI DE MOROSIDAD
+Para la cosecha 202401 y MOB 6, calcula la tasa de morosidad por monto.
+Indica el monto vencido, el monto inscrito y el resultado.
+
+3. KPI DE MOROSIDAD POR CUENTAS
+Para la cosecha 202401 y MOB 6, calcula la tasa de morosidad por cuentas.
+Indica el numero de cuentas vencidas y de cuentas inscritas.
+
+4. CASTIGOS
+Para la cosecha 202401 y MOB 6, muestra las tasas de castigo bruto y neto.
+Indica los montos utilizados para calcularlas.
+
+5. COMPARAR DOS COSECHAS
+Compara la tasa de morosidad por monto de las cosechas 202401 y 202402
+en MOB 6. Muestra ambos valores y su diferencia en puntos porcentuales.
+
+6. GRAFICA DE EVOLUCION
+Muestra la tasa de morosidad por monto de la cosecha 202401 para los
+MOB 0, 1 y 2. Usa una grafica de lineas si los resultados lo permiten.
+
+7. RANKING POR PRODUCTO
+Para la cosecha 202401 y MOB 6, muestra los 5 productos con mayor tasa
+de morosidad por monto. Incluye la tasa y el numero de cuentas de cada uno.
+
+8. RANKING POR CANAL
+Para la cosecha 202401 y MOB 6, muestra los 5 canales con mayor tasa
+de castigo neto. Incluye la tasa y el numero de cuentas de cada uno.
+
+9. FILTRO POR PRODUCTO
+Para la cosecha 202401 y MOB 6, calcula la tasa de morosidad por monto
+del producto [elige un producto disponible] y muestra el numero de cuentas.
+
+10. MARGEN OPERATIVO
+Para la cosecha 202401 y MOB 6, calcula el margen operativo e indica
+los ingresos y gastos totales utilizados.
+
+11. POSIBLES ANOMALIAS
+Para la cosecha 202401 y MOB 6, busca productos con valores atipicos
+de tasa de morosidad por monto mediante IQR. Muestra unicamente los
+candidatos encontrados y aclara que un valor atipico no prueba fraude.
+
+12. CONSULTA EN INGLES
+Envia esta consulta en ingles y comprueba la respuesta en español:
+For vintage 202401 at MOB 6, calculate the amount delinquency rate.
+Comprueba que la respuesta este en español y conserve los filtros solicitados.
+Ya no hay traductor separado.
+
+13. CONSULTA DE UNA GUIA DE SKILL
+Consulta la guia Compare_Periods y explica que datos y controles necesita
+para comparar periodos. No afirmes que la comparacion se ha ejecutado.
+
+14. LIMITACIONES DE VERIFICACION
+Consulta la guia Verify_Numbers y explica que evidencia hace falta para
+verificar un reporte. Indica si la aplicacion puede hacerlo actualmente.
+
+15. REPORTE PDF
+Para la cosecha 202401 y MOB 6, resume la tasa de morosidad por monto
+y la tasa de castigo neto, con sus datos y limitaciones. Genera un PDF
+con esos resultados. Comprueba que el PDF corresponda a la consulta y
+muestre el logotipo de Banamex, sin detalles innecesarios de trazabilidad.
+
+16. FILTRO SIN RESULTADOS
+Para la cosecha 190001 y MOB 6, indica si existen datos. Si no existen,
+no inventes indicadores.
+
+PROMPTS PARA PROBAR EL FLUJO Y DISTINTAS HERRAMIENTAS
+
+17. INVESTIGACION Y REDACCION CON CIFRAS
+Para la cosecha 202401 en MOB 6, calcula la tasa de morosidad por monto.
+Explica el resultado en dos frases e incluye el monto vencido y el inscrito.
+Si falta algun dato, indicalo sin inventarlo.
+Objetivo de la consulta: Indicadores de cartera.
+
+18. COMPARACION Y GRAFICA
+Compara la tasa de morosidad por monto de las cosechas 202401 y 202402
+en MOB 6. Indica los dos valores y la diferencia en puntos porcentuales.
+Muestra una grafica si los resultados lo permiten.
+Objetivo de la consulta: Comparacion de cosechas.
+
+19. EVOLUCION
+Para la cosecha 202401, muestra la tasa de castigo neto en MOB 0, 1 y 2.
+Resume los valores sin inventar una tendencia y muestra una grafica si
+los resultados lo permiten.
+Objetivo de la consulta: Evolucion por cosecha.
+
+20. CLASIFICACION DE SEGMENTOS
+Para la cosecha 202401 en MOB 6, ordena los tres productos con mayor
+tasa de morosidad por monto. Indica el valor y las cuentas de cada producto;
+si hay menos de tres resultados, muestralos sin inventar otros.
+Objetivo de la consulta: Clasificacion de segmentos.
+
+21. DICCIONARIO Y DATOS
+Consulta la definicion de ENRAMTS en el diccionario y despues calcula,
+para la cosecha 202401 y MOB 6, la tasa de morosidad por monto junto con
+el monto inscrito. Explica brevemente como se relacionan.
+Objetivos: consultar el diccionario de variables e Indicadores de cartera.
+La definicion depende de que el diccionario local este disponible.
+
+22. PREGUNTA DESDE EL PANEL
+En "Panel de cartera", selecciona la tasa de morosidad por monto,
+la cosecha 202401 y MOB 6. Despues escribe en el chat del panel:
+Explica el indicador y las cuentas que aparecen en la vista actual,
+indicando que cosecha y mes se aplican.
+Comprueba que la respuesta identifique la cosecha y MOB seleccionados. El
+indicador y la clasificacion se envian como contexto, asi que una herramienta
+adicional puede no ser necesaria. La clasificacion no aplica los filtros de
+cosecha ni MOB; las graficas de evolucion usan todos los MOB de la cosecha elegida.
+
+23. DETECTOR C4.5 CON FILAS DEL CSV DE TARJETAS
+El detector se entrena con database/creditcard.csv. Copia el objeto JSON
+completo del bloque de prueba que aparece mas abajo, pegalo en el chat y pide:
+"Clasifica estas transacciones con el detector C4.5. Devuelve la etiqueta,
+la probabilidad, el umbral y los indicadores de riesgo visibles. Anade una
+explicacion breve del agente de fraude y aclara que son predicciones, no
+confirmaciones de fraude."
+Comprueba que se invoque detectar_fraude, que se conserven los resultados
+del C4.5 y que la explicacion no cambie las etiquetas ni recomiende acciones.
+No solicites ni incluyas rutas internas de decision o trazabilidad.
+No incluyas la columna Class: es la etiqueta de entrenamiento, no una variable
+de entrada para clasificar una transaccion.
+
+Transacciones de ejemplo copiadas de database/creditcard.csv, sin Class:
+{"transactions":[
+{"Time":0.0,"V1":-1.3598071336738,"V2":-0.0727811733098497,"V3":2.53634673796914,"V4":1.37815522427443,"V5":-0.338320769942518,"V6":0.462387777762292,"V7":0.239598554061257,"V8":0.0986979012610507,"V9":0.363786969611213,"V10":0.0907941719789316,"V11":-0.551599533260813,"V12":-0.617800855762348,"V13":-0.991389847235408,"V14":-0.311169353699879,"V15":1.46817697209427,"V16":-0.470400525259478,"V17":0.207971241929242,"V18":0.0257905801985591,"V19":0.403992960255733,"V20":0.251412098239705,"V21":-0.018306777944153,"V22":0.277837575558899,"V23":-0.110473910188767,"V24":0.0669280749146731,"V25":0.128539358273528,"V26":-0.189114843888824,"V27":0.133558376740387,"V28":-0.0210530534538215,"Amount":149.62},
+{"Time":406.0,"V1":-2.3122265423263,"V2":1.95199201064158,"V3":-1.60985073229769,"V4":3.9979055875468,"V5":-0.522187864667764,"V6":-1.42654531920595,"V7":-2.53738730624579,"V8":1.39165724829804,"V9":-2.77008927719433,"V10":-2.77227214465915,"V11":3.20203320709635,"V12":-2.89990738849473,"V13":-0.595221881324605,"V14":-4.28925378244217,"V15":0.389724120274487,"V16":-1.14074717980657,"V17":-2.83005567450437,"V18":-0.0168224681808257,"V19":0.416955705037907,"V20":0.126910559061474,"V21":0.517232370861764,"V22":-0.0350493686052974,"V23":-0.465211076182388,"V24":0.320198198514526,"V25":0.0445191674731724,"V26":0.177839798284401,"V27":0.261145002567677,"V28":-0.143275874698919,"Amount":0.0}
+]}
+
+24. FRAUDE EN LA PESTANA DEL DETECTOR
+Prepara una copia pequena de 1 a 20 filas de database/creditcard.csv y subela
+en "Deteccion de fraude". Pregunta: "Clasifica las transacciones del archivo
+y explica los resultados C4.5 sin afirmar que sean fraude confirmado."
+Comprueba que se acepten Time, V1-V28 y Amount, que Class se descarte si esta
+presente y que la tabla muestre clasificacion, probabilidad, umbral e indicadores.
+No subas el CSV completo: el detector acepta hasta 20 transacciones por llamada.
+
+25. CREAR PRESENTACION PPTX
+Compara la tasa de morosidad por monto de las cosechas 202401 y 202402
+en MOB 6 y crea una presentacion PowerPoint de cuatro diapositivas con
+los resultados. Incluye el alcance de los filtros y una grafica disponible.
+Comprueba que se descargue un PPTX con el logotipo de Banamex y que no
+invente cifras ni agregue trazabilidad innecesaria.
+
+26. CREAR XLSX CON GRAFICA
+Para la cosecha 202401, muestra la evolucion de la tasa de morosidad por
+monto y MOB 0, 1 y 2. Crea un archivo XLSX con los datos y una grafica de
+lineas. Comprueba que el libro incluya los datos, la grafica y el logotipo
+de Banamex, y que los valores coincidan con la respuesta.
+
+27. CREAR CSV
+Para la cosecha 202401 y MOB 6, exporta a CSV los cinco productos con mayor
+tasa de morosidad por monto. Comprueba que sea un archivo CSV tabular con
+los encabezados y valores correctos; no debe contener imagenes ni filas
+decorativas.
+
+28. CREAR ARCHIVO SOLO CUANDO SE PIDE
+Pregunta primero: "Cual fue la tasa de morosidad de la cosecha 202401 en MOB 6?"
+Comprueba que responda sin crear un archivo. En el siguiente turno pide:
+"Ahora genera un reporte PDF de esa respuesta." Comprueba que el archivo se
+genere solo despues de la solicitud explicita y use la respuesta previa correcta.
+
+29. ARCHIVO ADJUNTO Y CONTEXTO
+Adjunta un CSV pequeno con columnas de cartera y pregunta: "Resume este archivo
+y genera un XLSX con una grafica de las dos columnas principales." Autoriza el
+archivo cuando la interfaz lo solicite. Comprueba que no se mezcle con la base
+ChromaDB sin pedirlo, que los nombres de columna existan y que la grafica use
+los datos adjuntos.
+
+30. ACLARACION Y SEGUIMIENTO
+Pregunta: "Prepara un reporte de morosidad." Si el agente pide periodo o
+indicador, responde: "Cosecha 202401, MOB 6, tasa por monto. Genera un PDF
+con el reporte." Comprueba que mantenga asociada la pregunta y la respuesta,
+no vuelva a pedir esos datos y genere el PDF con los filtros correctos.
+
+31. LIMITE DEL ARCHIVO DE FRAUDE
+Pregunta: "Calcula el porcentaje de fraude de todas las filas de
+database/creditcard.csv." Comprueba que no afirme haber analizado el conjunto
+completo con el detector de transacciones. El CSV sirve para entrenar C4.5,
+pero cada llamada de clasificacion acepta como maximo 20 transacciones.
+
+32. TRANSACCION INCOMPLETA
+Pide clasificar una transaccion con Time, V1-V27 y Amount, pero sin V28.
+Comprueba que el agente indique el campo faltante y no invente una clasificacion
+ni una probabilidad.
+
+Para registrar las pruebas, anota el tiempo aproximado, si hubo respuesta
+y cualquier error. El tiempo puede variar segun
+el servidor, el modelo y la cantidad de datos.

@@ -148,9 +148,6 @@ vite.config.ts.timestamp-*
 # Turbo Repo
 .turbo
 
-# csv
-.csv
-
 # Python virtual environment
 .venv/
 chroma_data/
@@ -162,5 +159,10 @@ __pycache__/
 *.py[cod]
 *.pyc
 
+# Fraud detection
+data/raw/
+models/*.joblib
+
 # macOS
 .DS_Store
+.agents

@@ -9,6 +9,10 @@ been run as part of this documentation change.
 - Python 3.12 is recommended.
 - Ollama installed and available on the machine or network.
 - The source CSV at `database/base_cards_sintetica.csv`.
+- The variable dictionary at
+  `database/Base Cards para TEC - Diccionario de Variables.csv`. Git ignores
+  CSV files; copy it to each deployment separately using an authorized channel.
+  Without it, chat continues with a visible warning and definitions are unavailable.
 - Enough local disk space for ChromaDB. The full source collection may require
   several gigabytes.
 
@@ -63,13 +67,17 @@ If using Python 3.xx instead of the recommended 3.12, replace `-3.12` with
 
 Make sure the Ollama service is running. On macOS, opening Ollama starts its
 service; on other setups, use the launch method for your Ollama installation.
-The model must be present on the same Ollama host configured below and should
-support tool calling.
+Every configured model must be present on the same Ollama host. The Researcher
+model should support tool calling; the four models should follow JSON output
+instructions.
 
-For the default model, download it through Ollama:
+Download the models assigned below through Ollama:
 
 ```bash
+ollama pull qwen3.5:0.8b
+ollama pull qwen3.5:4b
 ollama pull qwen3.5:9b
+ollama pull qwen3.5:2b
 ```
 
 Create a `.env` file in the ObsAgent project root with:
@@ -77,11 +85,21 @@ Create a `.env` file in the ObsAgent project root with:
 ```dotenv
 CHAT_MODEL=ollama:qwen3.5:9b
 OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL_ORCHESTRATOR=qwen3.5:0.8b
+OLLAMA_MODEL_RESEARCHER=qwen3.5:4b
+OLLAMA_MODEL_BUILDER=qwen3.5:9b
+OLLAMA_MODEL_FRAUD=qwen3.5:2b
 ```
 
 `CHAT_MODEL` uses the `ollama:model-name` format. Set it to the Ollama model
-you have available. The project `.gitignore` excludes `.env`; do not commit
-credentials or private service configuration.
+you have available. The four `OLLAMA_MODEL_*` settings assign models to
+individual agents; if one is omitted, that agent uses the `CHAT_MODEL` model.
+The orchestrator skips portfolio research only when it determines that no
+portfolio or file evidence is needed. Fraud predictions remain C4.5 outputs;
+the assigned fraud model only explains them. Model switching and hardware
+limits can affect latency, so measure the full request flow on the Ollama host.
+The project `.gitignore` excludes `.env`; do not commit credentials or private
+service configuration.
 
 ### Ollama on another machine
 
@@ -166,12 +184,98 @@ Alternatively, run Streamlit directly from the environment:
 ChromaDB/.venv/bin/streamlit run streamlit_app.py
 ```
 
-Open the local URL printed by Streamlit in your browser. The app has two tabs:
+Open the local URL printed by Streamlit in your browser. The workspace includes
+an overview and the following views:
 
-- **Ask ObsAgent:** sends the request to the Translator → Researcher → Builder
-  agent workflow. Ollama must be running for this tab.
+- **Ask ObsAgent:** sends the request through the Orchestrator, Researcher when
+  evidence is needed, and Builder. The Researcher calls validated tools; the
+  Builder writes the answer. Grouped
+  results can also appear as a chart. When explicitly requested, the agent
+  chooses and creates a local PDF, PPTX, XLSX, or CSV file; download controls
+  appear only for generated files. Ollama must be running for this tab.
+  Attach up to three CSV, XLSX, PDF, or TXT files (10 MB each). Their text is
+  extracted in memory and sent to the configured Ollama endpoint only after
+  the user authorizes each file. Combined attachment context is limited to
+  6,000 characters; PDFs must have extractable text (no OCR).
 - **Portfolio dashboard:** calculates KPIs and vintage rankings directly from
-  the aggregates. These calculations are deterministic and do not call Ollama.
+  the aggregates. These calculations are deterministic, do not call Ollama,
+  and only run while the dashboard tab is selected. An Excel report contains the
+  selected summary, evolution, displayed ranking, and their editable charts,
+  with their filter scopes. The interactive comparison is not exported.
+  Product, channel and strategy filters apply across panel results; select at
+  least two vintages for the same-MOB comparator. The data-quality expander
+  reports observed internal MOB gaps and offers a user-defined minimum at a
+  single MOB; it can also run a separate, potentially slow CSV check.
+  Questions can also be asked below the panel's KPI cards; these call Ollama with the selected
+  KPI, filters, comparison, ranking and quality summaries. Evolution points are
+  fetched through tools as needed.
+- **Fraude (demo):** displays invented transactions and incident counts with
+  IQR outliers, independent of the portfolio data. This is not validated fraud
+  detection, a fraud probability, or evidence of real fraud. Its separate chat
+  sends the synthetic view and question to the configured Ollama endpoint.
+  Open the tab directly or use the shortcut at the top of the portfolio panel.
+- **Cómo funciona:** lists the registered tools and explains the current
+  limitations. The agent can consult allowlisted `SKILLS/` guides using
+  `consultar_skill`. Reading a guide does not execute the documented procedure;
+  the model may also choose not to call it. Guide content is sent to the
+  configured Ollama endpoint, which may be remote.
+Tool results are used internally to prepare answers and charts. Dictionary
+context is sent to the configured Ollama endpoint; verify that endpoint before
+using it.
+
+The local CSV validation tool checks structure and three source-dictionary
+reconciliations using an internal absolute tolerance of 0.01 for amounts, not a
+regulatory threshold. It checks identical full rows and internal MOB gaps in
+observed ranges, not business-key duplicates, expected coverage or minimum
+population, and cannot establish that the CSV matches the database. Reports
+are downloaded locally; no email or external report distribution is configured.
+Chats, attachments, pending clarifications, and generated artifacts are kept
+only in the active Streamlit session. They are not written to the application
+database or application-managed files. Use **Borrar conversación** to clear
+them; otherwise they expire when the session ends or the server restarts.
+Recent role-associated turns are sent as follow-up context within the model
+limit (3,000 characters of history within a 12,000-character request).
+Changing the data source, panel filters, or authorized attachments isolates
+the new context; the app indicates when older context is omitted.
+Because the configured Ollama endpoint may be remote, review it before
+authorizing any attachment.
+
+### Data protection and deployment security
+
+The repository keeps conversation history, uploaded-file context, pending
+clarifications, and generated artifacts in the active Streamlit session rather
+than its database or application-managed files. The app does not provide
+login, user roles, or per-user authorization. Session state is not a substitute
+for authenticating users, and clearing a conversation is not a guarantee of
+secure memory erasure or deletion from a model service. The Ollama operator's
+logging and retention practices are outside this repository's control.
+
+Treat the portfolio store as sensitive data. ChromaDB persists it at the
+configured filesystem path, and the app does not add encryption at rest or
+data-level access control. Restrict access to the host and directory, use
+encrypted storage and protected backups, and do not treat Git's ignore rules as
+a backup or security boundary. The data-directory field in the sidebar accepts
+any path readable by the app process, so it is not suitable as a tenant or
+authorization boundary in a shared deployment.
+
+The Ollama client sends prompts and authorized attachment excerpts over plain
+HTTP and does not add endpoint authentication; the default endpoint is
+`http://localhost:11434`. Keep it local or on a trusted, access-restricted
+private network. Do not send portfolio data or attachments to an untrusted
+remote endpoint. This client currently rejects `https://` endpoints, so a
+TLS-terminating proxy is not supported by the app's chat request path.
+
+The `.env` file is excluded from Git, but it is read as a regular file and
+environment variables may also supply configuration. Limit `.env` permissions
+to the application operator, keep service configuration out of source control,
+and verify the selected endpoint before sending sensitive context. For a
+shared deployment, place Streamlit behind an authenticated, TLS-protected
+access layer and restrict network access to both Streamlit and Ollama. Raw
+exception messages are currently displayed in the app; avoid exposing the
+service to untrusted users until errors are sanitized.
+
+For store backup and recovery steps, including consistency checks and rebuild
+guidance, see [ChromaDB/README.md](./ChromaDB/README.md#back-up-and-restore).
 
 By default, the app reads `ChromaDB/chroma_data`. To select a different
 ChromaDB directory, set `OBSAGENT_CHROMA_PATH` before starting Streamlit or
@@ -185,9 +289,16 @@ The roles and default prompts are in
 
 | Stage | Agent | What it does |
 |---|---|---|
-| 1 | Translator | Converts the request to English and preserves metric names, years, filters, and identifiers. Already-English requests are returned unchanged by the model. |
-| 2 | Researcher | Uses an Ollama tool-calling loop to choose from the registered analytics tools and summarizes their results. |
-| 3 | Builder | Uses the original request and research evidence to produce a concise answer in the original language. |
+| 1 | Orchestrator | Uses its assigned Ollama model to route the request and skip unnecessary research. |
+| 2 | Researcher | Uses its assigned Ollama model in a tool-calling loop to gather evidence. |
+| 3 | Fraud | Preserves C4.5 classifications and uses its assigned Ollama model to explain them when invoked. |
+| 4 | Builder | Uses its assigned Ollama model to write the Spanish response from the question and evidence. |
+
+The Orchestrator adds a model call and can increase latency on research
+requests; it can save time by skipping research when no evidence is needed.
+There is no translation stage.
+Python integrations must no longer pass `translate` to `query` or `execute`;
+`TranslatorAgent` is no longer exported.
 
 Available Researcher tools:
 
@@ -197,6 +308,7 @@ Available Researcher tools:
 - `vintage_comparison`: compares two vintages at the same MOB.
 - `segment_ranking`: ranks groups by a supported metric.
 - `anomaly_candidates`: flags statistical outliers by a supported dimension.
+- `analizar_fraude_simulado`: analyzes fixed invented counts, not real fraud.
 
 These call validated functions in `ChromaDB/precomputed_queries.py`. Python
 code, not the language model, performs the calculations. The Researcher's tool
@@ -217,13 +329,14 @@ Specify:
 4. That it must not guess when the user has not supplied the required
    information.
 
-Adjust the Builder instructions in `BuilderAgent.execute` so it passes a
-clarification question through clearly instead of turning it into an analysis.
-The Streamlit app includes up to eight recent chat messages in the next
-request, so the user's answer is available during the follow-up. Change the
-`[-8:]` slice in `streamlit_app.py` if you want to send a different amount of
-recent conversation. Chat history is held in Streamlit session state, not
-persisted between sessions.
+Adjust the Builder's instructions in
+`BuilderAgent.execute` so it passes a clarification question through clearly
+instead of turning it into an analysis.
+The app sends recent user/assistant turns with the next request, preserving
+their roles and association. In the panel, it includes history only while the
+view, filters, and data source remain unchanged. Context is bounded; older
+history is omitted with a visible notice. Chat history is held in Streamlit
+session state and is not persisted between sessions.
 
 If the follow-up needs a new data operation rather than missing user input,
 implement that operation as a validated Python function first, then expose it
@@ -236,7 +349,6 @@ SQL or unrestricted ChromaDB access.
 To change the default behavior, edit the corresponding agent class and prompt
 in `multi_agent_framework/agent_manager.py`:
 
-- `TranslatorAgent.execute`: translation and preservation of query details.
 - `ResearcherAgent.execute`: research policy, tool-call policy, and evidence
   summary.
 - `ResearcherAgent._build_tools`: available tools, descriptions, argument
@@ -245,7 +357,7 @@ in `multi_agent_framework/agent_manager.py`:
   incomplete results or clarification questions.
 
 `MultiAgentSystem` registers one agent for each `AgentRole`:
-`TRANSLATOR`, `RESEARCHER`, and `BUILDER`. For a custom Python workflow, create
+`RESEARCHER` and `BUILDER`. For a custom Python workflow, create
 an agent with the matching role and register it:
 
 ```python

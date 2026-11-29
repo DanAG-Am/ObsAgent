@@ -149,6 +149,10 @@ COMMON_TERM_LABELS = {
 def display_answer(text: str) -> str:
     """Translate known technical identifiers without changing data values."""
     identifiers = {**COMMON_TERM_LABELS, **FIELD_LABELS, **TOOL_LABELS, **SKILL_LABELS}
+
+def display_answer(text: str) -> str:
+    """Translate known technical identifiers without changing data values."""
+    identifiers = {**FIELD_LABELS, **TOOL_LABELS, **SKILL_LABELS}
     identifiers.update({
         source: FIELD_LABELS[internal]
         for internal, source in SOURCE_FIELDS.items()
