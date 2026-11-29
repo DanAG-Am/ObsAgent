@@ -1,13 +1,25 @@
-# Local ChromaDB CSV example
+# ObsAgent ChromaDB Guide
 
-This project ingests `../database/base_cards_sintetica.csv` into a local,
-persistent Chroma collection. 
+ObsAgent uses a persistent local ChromaDB store containing the portfolio source
+records and a materialized aggregate collection used by KPI and dashboard
+queries.
 
-## Setup
+## Collections
 
-Run these commands from the repository root. Meaning, 
-try to always cd into ChromaDB folder before running.
-Python 3.12 is recommended:
+| Collection | Contents |
+|---|---|
+| `base_cards_sintetica` | Source rows ingested from `database/base_cards_sintetica.csv` |
+| `base_cards_sintetica_aggregates` | One row per vintage, MOB, product, channel, strategy, segment, age band, and score band |
+
+The application requires both collections. The default store is
+`ChromaDB/chroma_data/`. Set `OBSAGENT_CHROMA_PATH` or enter a directory in the
+Streamlit sidebar to use another store.
+
+## Create the environment
+
+Run commands from the repository root.
+
+### macOS/Linux
 
 ```bash
 python3.12 -m venv ChromaDB/.venv
@@ -15,163 +27,72 @@ ChromaDB/.venv/bin/python -m pip install --upgrade pip
 ChromaDB/.venv/bin/python -m pip install -r ChromaDB/requirements.txt
 ```
 
-If `ChromaDB/.venv` already exists, skip the first command.
-If your terminal prompt ends in `ChromaDB %`, first run `cd ..`, or use
-`.venv/bin/python` and paths relative to the current directory instead. 
+Reuse `ChromaDB/.venv` if it already exists.
 
-## Ingest the CSV
+### Windows PowerShell
+
+Use standard x64 CPython, not MSYS2 Python.
+
+```powershell
+py -3.12 -m venv .\ChromaDB\.venv
+& ".\ChromaDB\.venv\Scripts\python.exe" -m pip install --upgrade pip
+& ".\ChromaDB\.venv\Scripts\python.exe" -m pip install -r ".\ChromaDB\requirements.txt"
+```
+
+## Prepare the source CSV
+
+Place the source data at:
+
+```text
+database/base_cards_sintetica.csv
+```
+
+`ChromaDB/ingest_csv.py` requires these headers:
+
+```text
+VINTAGE, STRATEGY, STRATEGY_SEGMENT, PRODUCT, CHANNEL, AGE_TAG, SCORE_TAG,
+MOB, ACCOUNTS, CREDITLINESAMTS, ENRACCTS, OVER30ACCTS, OVER30AMTS, GCLAMTS,
+NCLAMTS, RECOVERYAMTS, ENRAMTS, REVENUE, EXPENSES_ACQ, EXPENSES_ECM_VAR,
+EXPENSES_ECM_FIX, EXPENSES_TOTAL
+```
+
+The script validates the header names, integer columns, finite floating-point
+values, row field counts, and duplicate headers before writing to ChromaDB.
+
+## Ingest source rows
+
+### macOS/Linux
 
 ```bash
 ChromaDB/.venv/bin/python ChromaDB/ingest_csv.py
 ```
 
-The script reads the CSV in batches, upserts every row into the
-`base_cards_sintetica` collection, and runs a sample similarity query. It
-prints the number of ingested rows, collection count, query, and results.
-The first full ingestion can take several minutes and requires several
-gigabytes of local disk space.
+### Windows PowerShell
 
-The local database is stored in `ChromaDB/chroma_data/`. Running the script
-again is safe: the same row IDs are upserted, so records are preserved rather
-than deleted.
-
-## Confirm the database and data
-
-Check the installed Chroma version:
-
-```bash
-ChromaDB/.venv/bin/python -c "import chromadb; print(chromadb.__version__)"
+```powershell
+& ".\ChromaDB\.venv\Scripts\python.exe" ".\ChromaDB\ingest_csv.py"
 ```
 
-Confirm that the collection exists and contains the expected rows:
+The ingestion script:
 
-```bash
-ChromaDB/.venv/bin/python - <<'PY'
-import chromadb
+- reads 5,000 rows per batch;
+- creates stable IDs in the form `row-0`, `row-1`, and so on;
+- upserts the source collection;
+- stores stable hashed embeddings and source metadata;
+- prints a validation count, collection count, and sample similarity query.
 
-client = chromadb.PersistentClient(path="ChromaDB/chroma_data")
-collection = client.get_collection("base_cards_sintetica")
-print("collection:", collection.name)
-print("row count:", collection.count())
-print("sample IDs:", collection.peek(3)["ids"])
-PY
-```
+Running ingestion again updates existing source IDs. It does not delete source
+rows that are no longer present if the CSV shrinks; rebuild the store or
+remove the old collection if exact source synchronization is required.
 
-The command above must be run from the repository root. If you are already
-inside `ChromaDB`, use this equivalent command instead:
+The first full ingestion may take several minutes and can require several
+gigabytes of disk space.
 
-```bash
-.venv/bin/python - <<'PY'
-import chromadb
+## Build the aggregate collection
 
-client = chromadb.PersistentClient(path="chroma_data")
-collection = client.get_collection("base_cards_sintetica")
-print("collection:", collection.name)
-print("row count:", collection.count())
-print("sample IDs:", collection.peek(3)["ids"])
-PY
-```
+Rebuild aggregates after ingestion or whenever the source CSV changes.
 
-When copying a command from this README, copy only the contents of the code
-block; do not copy the ``` markers.
-
-The current CSV contains 1,089,833 rows, so a successful import should report
-that count. You can also confirm that the persisted files exist:
-
-```bash
-du -sh ChromaDB/chroma_data
-```
-
-## Back up and restore
-
-The complete persistent store is `ChromaDB/chroma_data/`. It contains both the
-source and aggregate collections. Git ignores this directory; that prevents
-accidental commits but does not encrypt or back up the data. Back up the entire
-directory, not an individual SQLite or vector file. If the app uses
-`OBSAGENT_CHROMA_PATH` or a different directory entered in the sidebar, back up
-that actual directory instead.
-
-### Create a backup
-
-1. Stop Streamlit and any ingestion or aggregation process that could write to
-   the store. A filesystem copy while ChromaDB is being written may be
-   inconsistent.
-2. From the repository root, create an archive on an access-controlled,
-   encrypted backup volume. This example is for macOS/Linux:
-
-   ```bash
-   mkdir -p /secure/backups
-   tar -czf /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz ChromaDB/chroma_data
-   tar -tzf /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz >/dev/null
-   shasum -a 256 /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz \
-     > /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz.sha256
-   ```
-
-   Keep the archive and checksum outside the repository, preferably in
-   separate protected storage. On Windows, use an equivalent archive and
-   checksum tool while following the same stop, access, and verification
-   requirements.
-3. Record the backup date, `chromadb` version, and the counts of both
-   collections. Keep the source CSV at `database/base_cards_sintetica.csv`
-   backed up separately if it may be needed to rebuild the store. Do not rely
-   on Git for either data file.
-
-The repository does not schedule backups or define a retention period. Set
-backup frequency, retention, and recovery objectives according to the data
-owner's requirements, and periodically test a restore in an isolated location.
-
-### Restore a backup
-
-1. Stop Streamlit and all processes that use or write to the target store.
-2. Verify the archive against its recorded checksum:
-
-   ```bash
-   shasum -a 256 -c /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz.sha256
-   ```
-
-   If the target directory already exists, rename it to a separate dated path
-   and keep it until the restored data has been validated; do not merge the
-   archive into it.
-3. From the repository root, extract the archive so that it restores
-   `ChromaDB/chroma_data/`:
-
-   ```bash
-   tar -xzf /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz -C .
-   ```
-
-   For a custom `OBSAGENT_CHROMA_PATH`, extract or copy the restored directory
-   to that configured path instead. Restrict its filesystem permissions to
-   the application operator and authorized maintainers.
-4. Use the same ChromaDB version recorded with the backup. Confirm that both
-   collections exist and contain data before restarting the app:
-
-   ```bash
-   ChromaDB/.venv/bin/python - <<'PY'
-   import chromadb
-
-   client = chromadb.PersistentClient(path="ChromaDB/chroma_data")
-   for name in ("base_cards_sintetica", "base_cards_sintetica_aggregates"):
-       collection = client.get_collection(name)
-       print(name, collection.count())
-   PY
-   ```
-
-   For a custom data directory, use its configured path in this check as well.
-   Compare the counts with the recorded values, then verify representative
-   queries and dashboard results. `get_collection` is intentional here: it
-   fails if a collection is missing instead of creating an empty one.
-5. If no valid store backup is available, restore the separately backed-up
-   source CSV, rerun the ingestion command above, and rebuild the aggregate
-   collection using the steps in **Precomputed analytical queries** below.
-
-## Precomputed analytical queries
-
-`precomputed_queries.py` materializes the source collection into
-`base_cards_sintetica_aggregates`, grouped by vintage, MOB, product, channel,
-strategy, strategy segment, age band, and score band. The query functions then
-apply validated ChromaDB metadata filters and calculate KPIs deterministically.
-
-Run this from the repository root after ingestion:
+### macOS/Linux
 
 ```bash
 ChromaDB/.venv/bin/python - <<'PY'
@@ -181,14 +102,146 @@ from ChromaDB.precomputed_queries import (
 )
 
 source, aggregates = open_collections()
-print("aggregate rows:", build_aggregate_collection(source, aggregates))
+print("Aggregate rows:", build_aggregate_collection(source, aggregates))
 PY
 ```
 
-The language model should call `portfolio_kpis`, `cohort_curve`,
-`vintage_comparison`, `kpis_by_dimension`, `segment_ranking`, or
-`anomaly_candidates` with validated parameters. It must not construct
-arbitrary ChromaDB filters or SQL.
+### Windows PowerShell
 
-To confirm retrieval as well as storage, rerun the ingestion command and check
-that its output includes `Collection count: 1,089,833` and a `Results:` section.
+```powershell
+& ".\ChromaDB\.venv\Scripts\python.exe" -c "from ChromaDB.precomputed_queries import build_aggregate_collection, open_collections; source, aggregates = open_collections(); print('Aggregate rows:', build_aggregate_collection(source, aggregates))"
+```
+
+The aggregate builder deletes all existing aggregate IDs and materializes the
+current business-grain totals from the source collection. It does not modify
+the source collection.
+
+The app must have a non-empty aggregate collection; otherwise dashboard
+results cannot be calculated.
+
+## Verify the store
+
+Check the ChromaDB version and both collections from the repository root:
+
+```bash
+ChromaDB/.venv/bin/python - <<'PY'
+import chromadb
+
+client = chromadb.PersistentClient(path="ChromaDB/chroma_data")
+for name in (
+    "base_cards_sintetica",
+    "base_cards_sintetica_aggregates",
+):
+    collection = client.get_collection(name)
+    print(name, collection.count())
+PY
+```
+
+For Windows PowerShell:
+
+```powershell
+& ".\ChromaDB\.venv\Scripts\python.exe" -c "import chromadb; client=chromadb.PersistentClient(path='ChromaDB/chroma_data'); [print(name, client.get_collection(name).count()) for name in ('base_cards_sintetica','base_cards_sintetica_aggregates')]"
+```
+
+`get_collection` fails if a collection is missing. A successful setup should
+list both collection names and non-zero counts.
+
+For a custom store, replace `ChromaDB/chroma_data` with the exact
+`OBSAGENT_CHROMA_PATH` or sidebar directory.
+
+## Deterministic queries
+
+`precomputed_queries.py` applies validated metadata filters and calculates
+portfolio measures and KPIs. The supported tool handlers include:
+
+- `portfolio_kpis`
+- `cohort_curve`
+- `kpis_by_dimension`
+- `vintage_comparison`
+- `segment_ranking`
+- `anomaly_candidates`
+
+Python must own all SQL-like filters and numeric calculations. The language
+model does not construct arbitrary ChromaDB expressions.
+
+## Custom store paths
+
+For ingestion, `ingest_csv.py` always writes to
+`ChromaDB/chroma_data/`. For a custom store, back up or copy the data through
+ChromaDB and set `OBSAGENT_CHROMA_PATH` when starting Streamlit.
+
+To open or rebuild a custom store, pass its path to `open_collections`:
+
+```bash
+ChromaDB/.venv/bin/python - <<'PY'
+from ChromaDB.precomputed_queries import (
+    build_aggregate_collection,
+    open_collections,
+)
+
+source, aggregates = open_collections("/secure/obsagent-chroma")
+print("Aggregate rows:", build_aggregate_collection(source, aggregates))
+PY
+```
+
+Stop all processes that use the store before changing or copying it.
+
+## Backup
+
+The complete persistent store is the directory selected for ChromaDB. It
+contains the SQLite and collection data. Back up the whole directory, not a
+single database or vector file.
+
+Do not use filesystem copies while ingestion, aggregate rebuilding, or
+Streamlit queries are writing to the store.
+
+macOS/Linux example:
+
+```bash
+mkdir -p /secure/backups
+tar -czf /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz \
+  ChromaDB/chroma_data
+tar -tzf /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz >/dev/null
+shasum -a 256 /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz \
+  > /secure/backups/obsagent-chroma-YYYYMMDD.tar.gz.sha256
+```
+
+On Windows, use an equivalent archive and checksum tool for the same selected
+directory. Store the backup and source CSV in access-controlled storage.
+ChromaDB data and CSV files are ignored by Git and are not encrypted or backed
+up automatically.
+
+Record:
+
+- backup date;
+- ChromaDB version;
+- source and aggregate collection counts;
+- source CSV checksum;
+- exact store path.
+
+## Restore
+
+1. Stop Streamlit and all ingestion or rebuild processes.
+2. Verify the backup checksum.
+3. Rename an existing target directory instead of merging backup files into it.
+4. Extract or copy the complete store to the original or configured path.
+5. Start the app with the same ChromaDB version used for the backup.
+6. Verify both collection names and counts.
+
+If no valid backup exists:
+
+1. Restore `database/base_cards_sintetica.csv`.
+2. Run ingestion for `base_cards_sintetica`.
+3. Rebuild `base_cards_sintetica_aggregates`.
+4. Verify representative KPIs and dashboard results.
+
+## Security and maintenance
+
+- ChromaDB persists data without application-level encryption or row-level access
+  control.
+- Restrict store permissions and backup access to authorized operators.
+- Back up the source CSV separately if the store must be rebuildable.
+- Test restores periodically in an isolated location.
+- Rebuild aggregates after source updates; do not assume existing aggregates
+  remain synchronized automatically.
+- Check logs and collection counts after ingestion or restore.

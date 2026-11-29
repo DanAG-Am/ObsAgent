@@ -1,100 +1,181 @@
-# Identidad visual — ObsAgent
+# Identidad visual - ObsAgent
 
-## 1. Esencia de marca
+## 1. Esencia
 
-ObsAgent convierte señales financieras complejas en decisiones claras. Su identidad combina la
-precisión de una plataforma de riesgo con una expresión visual más humana, contemporánea y
-editorial.
+ObsAgent presenta análisis de cartera con una estética de aplicación
+financiera corporativa: superficies claras, datos organizados, acentos en rojo
+Banamex y azul, y un hero oscuro que distingue la vista de inicio.
 
 **Atributos:** inteligente, confiable, directa, humana y proactiva.
 
-**Principio visual:** “Claridad en la complejidad”. Las interfaces deben mostrar mucha información
-sin sentirse pesadas: jerarquía tipográfica fuerte, superficies amplias, datos resaltados y
-explicaciones breves.
+**Principio visual:** la información compleja debe conservar una jerarquía
+visible. Las tarjetas y tablas mantienen mucho contenido legible sin saturar
+la interfaz.
 
-## 2. Paleta de color
+## 2. Paleta configurada
 
-### Colores principales
+Los colores principales se definen en `.streamlit/config.toml`.
 
-| Token         | Hex       | Uso                                                |
-| ------------- | --------- | -------------------------------------------------- |
-| `--ink-950`   | `#071522` | Fondos inmersivos, navegación y hero               |
-| `--ink-900`   | `#0B2030` | Superficies oscuras secundarias                    |
-| `--teal-500`  | `#18B9AA` | Acción principal, datos positivos y gráficas       |
-| `--teal-300`  | `#80F4DC` | Luz, énfasis sobre fondos oscuros                  |
-| `--coral-500` | `#FF5D45` | Alertas, llamadas editoriales y puntos de atención |
+| Uso | Color | Hex |
+|---|---|---|
+| Principal y acciones | Rojo Banamex | `#C90037` |
+| Fondo general | Azul grisáceo claro | `#F4F7FB` |
+| Superficies y tarjetas | Blanco | `#FFFFFF` |
+| Texto principal | Azul oscuro | `#102A43` |
+| Enlaces | Azul | `#005A9C` |
+| Bordes principales | Azul grisáceo | `#CCD9E7` |
+| Fondo lateral | Azul claro | `#EAF1F8` |
+| Encabezados de tablas | Azul claro | `#E8F0F8` |
 
-### Neutros
+La interfaz utiliza blanco como superficie secundaria dentro de las tarjetas
+expandidas. El sidebar usa `#EAF1F8` y conserva texto y bordes definidos por
+el tema.
 
-| Token         | Hex       | Uso                        |
-| ------------- | --------- | -------------------------- |
-| `--cloud-50`  | `#F4F7F6` | Fondo general              |
-| `--white`     | `#FFFFFF` | Tarjetas y texto invertido |
-| `--slate-700` | `#40505D` | Texto secundario           |
-| `--line`      | `#DDE6E4` | Bordes y divisores         |
+El color del hero no pertenece al tema global de Streamlit. Se aplica mediante
+CSS dentro de `streamlit_app.py`:
 
-### Semántica
+| Uso | Hex |
+|---|---|
+| Hero profundo | `#071522` |
+| Superficie secundaria oscura | `#0B2030` |
+| Texto claro | `#FFFFFF` |
+| Texto secundario claro | `#DDE6E4` |
+| Enlace luminoso del hero | `#80F4DC` |
+| Destello rojo del gradiente | `rgba(230, 0, 60, 0.22)` |
 
-- **Positivo / verificado:** `#18B9AA`
-- **Atención:** `#E7A33E`
-- **Crítico:** `#E45555`
-- **Información:** `#4779D9`
+## 3. Paleta de gráficas
 
-No usar el coral como color de éxito. En superficies oscuras, preferir `--teal-300` para conservar
-contraste.
+Streamlit configura esta secuencia categórica:
 
-## 3. Tipografía
+1. `#005A9C` - azul
+2. `#C90037` - rojo
+3. `#007D87` - verde azulado
+4. `#657B98` - azul grisáceo
+5. `#744595` - violeta
+6. `#B85F22` - naranja
 
-- **Display y titulares:** `Manrope`, pesos 600–700. Uso editorial, tracking negativo moderado.
-- **Interfaz y datos:** `DM Sans`, pesos 400–700. Botones, tablas, etiquetas y cifras.
-- **Cifras destacadas:** Manrope 700, cifras tabulares cuando estén disponibles.
+Usar el azul como serie principal siempre que sea posible. Reservar el rojo
+para énfasis, acciones críticas o indicadores negativos según el contexto.
+El verde azulado sirve para diferenciar una segunda serie; el resto de colores
+amplía la serie cuando existen varias categorías.
 
-Escala recomendada:
+Las gráficas individuales pueden aplicar estos mismos tonos o colores semánticos
+de Streamlit. No deben depender de la marca para comunicar un estado: los
+estatus negativos, positivos o incompletos deben incluir texto o icono.
 
-- Hero: `clamp(2.35rem, 4vw, 4.7rem)`, interlineado 0.96.
-- Título de página: 1.6–2rem.
-- Título de tarjeta: 0.875–1rem.
-- Cuerpo: 0.75–0.875rem.
-- Etiqueta: 0.6–0.7rem, mayúsculas y tracking de 0.08–0.14em.
+## 4. Tipografía
 
-## 4. Fotografía y creativos
+El tema actual usa:
 
-- Mostrar personas tomando decisiones, equipos analizando información y tecnología en contexto.
-- Preferir encuadres amplios o medios con espacio negativo para superponer contenido.
-- Aplicar gradientes azul petróleo para integrar la foto con la interfaz.
-- Evitar fotografías genéricas de apretones de manos, monedas apiladas o sonrisas posadas.
-- Los recursos gráficos propios usan órbitas finas, halos luminosos, curvas de datos y bloques de
-  color coral. Deben acompañar el contenido, nunca competir con las métricas.
-- Toda imagen externa debe incluir texto alternativo y atribución cuando la licencia lo requiera.
+- `font: sans-serif`
+- `headingFont: sans-serif`
+- Tamaños de títulos: `2.6rem`, `2rem`, `1.5rem`, `1.2rem`, `1rem` y `0.875rem`.
+- Peso de métricas: `700`
+- Tamaño de métricas: `2rem`
 
-## 5. Superficies, forma y profundidad
+La aplicación no declara Manrope, DM Sans ni otras fuentes externas.
+No descargar ni depender de fuentes adicionales sin actualizar
+`.streamlit/config.toml` y este documento.
 
-- Radio base de tarjetas: 12–18 px.
-- Hero y superficies destacadas: 24–28 px.
-- Botones: radio completo o 8–12 px según jerarquía.
-- Bordes finos y fríos (`--line`); sombras amplias y suaves.
-- Sobre fotografía se permite vidrio oscuro: fondo semitransparente, borde blanco al 15% y
-  `backdrop-filter`.
+El hero usa tamaños CSS adaptativos:
 
-## 6. Iconografía y visualización de datos
+- Título: `clamp(2rem, 4vw, 3.2rem)`
+- Interlineado: `1.1`
+- Espaciado entre letras: `-0.035em`
+- Producto: `0.8rem`
+- Etiqueta: `0.75rem`
 
-- Iconos lineales, 1.8 px, extremos redondeados y formas sencillas.
-- Evitar mezclar familias o usar emojis.
-- Series principales en teal; umbrales en ámbar; anomalías críticas en rojo.
-- Las razones se muestran como razón de sumas, nunca como promedio de tasas por fila.
-- Toda gráfica debe tener título, contexto temporal, leyenda y un hallazgo narrativo.
+## 5. Superficies y forma
 
-## 7. Voz y microcopy
+- Radio base: `12px`.
+- Radio de botones: `8px`.
+- Bordes visibles en widgets y tarjetas según el tema.
+- El hero usa radio de `26px`.
+- El hero tiene una sombra amplia de `0 18px 48px rgba(7, 21, 34, 0.14)`.
+- El sidebar usa una superficie azul clara separada del fondo principal.
 
-- Frases directas y orientadas a decisión: “Explorar hallazgos”, “Revisar segmento”.
-- Titulares editoriales breves: “Claridad para decidir. Inteligencia para actuar.”
-- Explicar cambios en lenguaje natural y siempre incluir magnitud, periodo y segmento.
-- Evitar tecnicismos innecesarios, tono promocional excesivo o afirmaciones sin respaldo.
+Las tarjetas de contenido son las superficies blancas de Streamlit. Deben
+conservar un espaciado amplio y legible; no convertirlas en paneles densos o
+multicolor.
 
-## 8. Accesibilidad y movimiento
+## 6. Hero y branding
 
-- Contraste mínimo WCAG AA.
-- Nunca comunicar estado solo con color; acompañar con icono o texto.
-- Foco visible para controles interactivos.
-- Transiciones entre 160 y 260 ms; respetar `prefers-reduced-motion`.
-- La versión móvil conserva primero: título, estado de cartera, KPIs y hallazgos críticos.
+La página de inicio muestra el hero completo:
+
+> Claridad para decidir. Inteligencia para actuar.
+
+El hero combina:
+
+- fondo degradado azul oscuro;
+- destello rojo Banamex en la esquina superior derecha;
+- etiqueta en verde claro `#80F4DC`;
+- texto secundario claro `#DDE6E4`;
+- el identificador `ObsAgent · Inteligencia de cartera`.
+
+La aplicación incluye el logo de Banamex mediante `st.logo`. Mantenerlo
+visible sin modificar su proporción ni usarlo como sustituto del nombre
+ObsAgent.
+
+En las otras pestañas se oculta el hero completo y se conserva la identidad
+mediante el sidebar y el tema visual.
+
+## 7. Iconografía y controles
+
+Usar iconos de Material disponibles en Streamlit mediante
+`:material/nombre_del_icono:`. Mantener una familia visual consistente:
+
+- Inicio y navegación: `analytics`, `fact_check`, `forum`, `monitoring`.
+- Detección de fraude: `security`.
+- Acciones: `arrow_forward`.
+- Contenido: `build`, `route`, `menu_book`, `tune`, `shield`.
+
+No mezclar emojis con iconos de interfaz ni utilizar iconografía decorativa
+dentro de las cifras o tablas.
+
+Los botones principales usan el rojo configurado como color primario. Los
+botones secundarios pueden conservar el estilo neutro de Streamlit.
+
+## 8. Visualización de datos
+
+- Priorizar tablas, tarjetas KPI y gráficas con título y contexto.
+- Mostrar unidades, periodo, cosecha y filtros junto a cada cifra.
+- No usar solamente color para indicar estados.
+- Etiquetar clasificaciones, filtros y advertencias.
+- Evitar declarar una relación causal en indicadores o rutas de decisión.
+- Las gráficas usan rojo, azul y verde azulado solo dentro de la paleta
+  configurada o con una diferencia semántica explícita.
+
+La visualización debe comunicar magnitud y alcance. En el panel de cartera,
+el KPI visible y los filtros seleccionados forman parte del contexto de una
+gráfica o exportación.
+
+## 9. Voz y microcopy
+
+La interfaz está en español y usa mensajes directos:
+
+- "Explora tu cartera y convierte los datos en respuestas basadas en evidencia."
+- "Iniciar análisis"
+- "Abrir panel"
+- "Analizar transacciones"
+
+Escribir frases breves, operativas y orientadas a decisión. Explicar el alcance
+cuando exista una limitación, como un contexto recortado, OCR no disponible,
+datos incompletos o una clasificación que no confirma fraude.
+
+Evitar tecnicismos innecesarios y afirmaciones sin datos visibles.
+
+## 10. Movimiento y accesibilidad
+
+El hero utiliza una transición de entrada de `220 ms`:
+
+- entrada de opacidad desde `0.85`;
+- desplazamiento vertical desde `4px`;
+- respeta `prefers-reduced-motion`.
+
+Las pantallas deben conservar:
+
+- contraste suficiente entre texto y fondo;
+- foco visible en controles;
+- estado textual además del color;
+- etiquetas visibles en widgets;
+- jerarquía móvil con título, estado, KPIs y hallazgos antes que detalles.
