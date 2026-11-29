@@ -33,12 +33,12 @@ EMBEDDING_DIMENSION = 64  # Standard ChromaDB embedding dimension
 BATCH_SIZE = 5000  # Batch size for aggregation materialization
 
 CATEGORIES = {
-    "vintage": "Temporal segmentation by vintage year",
-    "strategy_segment": "Strategy segment breakdown", 
-    "product": "Individual product lines",
-    "channel": "Distribution channel analysis",
-    "age_tag": "Age cohort segmentation",
-    "score_tag": "Score-based customer segmentation",
+    "vintage": "Segmentación temporal por cosecha",
+    "strategy_segment": "Clasificación por estrategia",
+    "product": "Líneas de productos individuales",
+    "channel": "Análisis por canal de distribución",
+    "age_tag": "Segmentación por grupo de edad",
+    "score_tag": "Segmentación por puntuación de clientes",
 }
 
 # Dimension mapping for data retrieval

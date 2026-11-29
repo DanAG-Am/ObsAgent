@@ -5,8 +5,30 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .variable_dictionary import SOURCE_FIELDS
-
+SOURCE_FIELDS = {
+    "vintage": "VINTAGE",
+    "strategy": "STRATEGY",
+    "strategy_segment": "STRATEGY_SEGMENT",
+    "product": "PRODUCT",
+    "channel": "CHANNEL",
+    "age_tag": "AGE_TAG",
+    "score_tag": "SCORE_TAG",
+    "mob": "MOB",
+    "accounts": "ACCOUNTS",
+    "credit_lines_amount": "CREDITLINESAMTS",
+    "enrolled_accounts": "ENRACCTS",
+    "over30_accounts": "OVER30ACCTS",
+    "over30_amount": "OVER30AMTS",
+    "gross_chargeoff_amount": "GCLAMTS",
+    "net_chargeoff_amount": "NCLAMTS",
+    "recovery_amount": "RECOVERYAMTS",
+    "enrolled_amount": "ENRAMTS",
+    "revenue": "REVENUE",
+    "acquisition_expense": "EXPENSES_ACQ",
+    "variable_ecm_expense": "EXPENSES_ECM_VAR",
+    "fixed_ecm_expense": "EXPENSES_ECM_FIX",
+    "total_expense": "EXPENSES_TOTAL",
+}
 
 TOOL_LABELS = {
     "detectar_fraude": "Detectar fraude con C4.5",
@@ -87,6 +109,11 @@ FIELD_LABELS = {
     "gasto_adquisicion_fuera_de_mob_cero": "Gasto de adquisición fuera del mes cero",
     "$gte": "Desde (inclusive)", "$lte": "Hasta (inclusive)",
     "$gt": "Mayor que", "$lt": "Menor que",
+    "category": "Categoría",
+    "categories": "Categorías",
+    "rank": "Posición",
+    "ranking": "Clasificación",
+    "ranked_items": "Elementos clasificados",
 }
 
 SKILL_LABELS = {
@@ -101,6 +128,27 @@ SKILL_LABELS = {
     "Validate_CSV_schema": "Validar estructura del CSV", "Validate_Data_Quality": "Validar calidad de datos",
 }
 
+COMMON_TERM_LABELS = {
+    "ranking": "clasificación",
+    "rankings": "clasificaciones",
+    "rank": "posición",
+    "category": "categoría",
+    "categories": "categorías",
+    "segment": "segmento",
+    "segments": "segmentos",
+    "performance": "desempeño",
+    "growth": "crecimiento",
+    "decline": "disminución",
+    "increase": "aumento",
+    "decrease": "reducción",
+    "results": "resultados",
+    "revenue": "ingresos",
+    "delinquency": "morosidad",
+}
+
+def display_answer(text: str) -> str:
+    """Translate known technical identifiers without changing data values."""
+    identifiers = {**COMMON_TERM_LABELS, **FIELD_LABELS, **TOOL_LABELS, **SKILL_LABELS}
 
 def display_answer(text: str) -> str:
     """Translate known technical identifiers without changing data values."""
@@ -142,6 +190,12 @@ def display_value(value: Any, parent: str = "") -> Any:
     if isinstance(value, list):
         return [display_value(item, parent) for item in value]
     if isinstance(value, str):
+        if parent == "age_tag":
+            age_labels = {
+                "01| Young < 25": "Menor de 25 años",
+                "Young < 25": "Menor de 25 años",
+            }
+            return age_labels.get(value.strip(), value)
         if parent in {"group_by", "metric"}:
             return FIELD_LABELS.get(value, value)
         if parent == "tool":
@@ -163,3 +217,6 @@ def display_value(value: Any, parent: str = "") -> Any:
                 "Legitimate": "Legítima",
             }.get(value, value)
     return value
+
+# Alias para compatibilidad con las pruebas de traducción.
+display_trace_value = display_value

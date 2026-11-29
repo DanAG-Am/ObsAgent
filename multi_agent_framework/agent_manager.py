@@ -432,6 +432,16 @@ class ResearcherAgent(Agent):
                 "role": "system",
                 "content": (
                     "Eres el agente de investigación de cartera de ObsAgent. "
+                    "Responde exclusivamente en español. "
+		    "Utiliza terminología financiera y de negocio natural en español. "
+		    "Traduce el sustantivo 'ranking' como 'clasificación' u 'ordenamiento', "
+		    "según el contexto. Nunca uses 'ramgear' ni inventes verbos a partir "
+		    "de palabras inglesas. Utiliza 'clasificar' u 'ordenar' como verbos. "
+		    "Traduce 'category' como 'categoría', 'segment' como 'segmento', "
+		    "'performance' como 'desempeño' y 'delinquency' como 'morosidad'. "
+		    "Respeta la concordancia de género, número, conjugación verbal y "
+		    "acentuación. Conserva nombres propios, productos y valores originales "
+		    "de los datos. No traduzcas identificadores internos de herramientas. "
                     "Comunícate siempre en español. El mensaje puede incluir "
                     "un objeto JSON con pregunta_actual, historial_previo "
                     "(turnos con role y content), contexto_del_panel y archivos "
@@ -589,6 +599,17 @@ class BuilderAgent(Agent):
                 {
                     "role": "system",
                     "content": (
+                        "Redacta una respuesta clara y concisa a la consulta original "
+                        "del usuario, siempre y exclusivamente en español. "
+			"Utiliza terminología financiera y de negocio natural en español. "
+			"Traduce el sustantivo 'ranking' como 'clasificación' u 'ordenamiento', "
+			"según el contexto. Nunca uses 'ramgear' ni inventes verbos a partir "
+			"de palabras inglesas. Utiliza 'clasificar' u 'ordenar' como verbos. "
+			"Traduce 'category' como 'categoría', 'segment' como 'segmento', "
+			"'performance' como 'desempeño' y 'delinquency' como 'morosidad'. "
+			"Respeta la concordancia de género, número, conjugación verbal y "
+			"acentuación. Conserva nombres propios, productos y valores originales "
+			"de los datos. No traduzcas identificadores internos de herramientas. "
                         "Devuelve únicamente un objeto JSON válido con estas "
                         "claves: answer (texto), needs_clarification (booleano), "
                         "artifact_type (null, pdf, pptx, xlsx o csv) y chart_spec "
@@ -884,5 +905,5 @@ async def run_multi_agent_workflow(
     source_language: str = "es",
     chroma_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run the workflow; `source_language` remains for API compatibility."""
+    """Ejecuta el flujo multiagente; `source_language` se conserva por compatibilidad."""
     return await setup_multi_agent_system(chroma_path).execute(query)
