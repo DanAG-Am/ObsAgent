@@ -12,6 +12,7 @@ import streamlit as st
 
 from multi_agent_framework.agent_manager import DEFAULT_CHROMA_PATH
 from multi_agent_framework.query_service import KPIType, QueryService
+from multi_agent_framework.display_labels import display_answer
 
 
 KPI_LABELS = {
@@ -608,7 +609,7 @@ with chat_tab:
                     else:
                         request = prompt
                     result = asyncio.run(service.query(request))
-                    answer = result["final_answer"]
+                    answer = display_answer(result["final_answer"])
                     if not answer:
                         st.warning("El agente no generó una respuesta.")
                     else:
