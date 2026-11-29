@@ -1032,6 +1032,45 @@ def test_fraud_chat_offers_five_contextual_questions_after_classification():
         assert len(fraud_questions.options) == 5
 
 
+def test_fraud_view_renders_classification_when_interpretation_fails():
+    result = {
+        "aviso": "Las clasificaciones son señales del modelo.",
+        "interpretation_error": "fraud model unavailable",
+        "resultados": [{
+            "transaccion": 1,
+            "risk_level": "Fraudulent",
+            "fraud_probability": 0.9,
+            "threshold": 0.6,
+            "risk_reasons": [],
+            "explanation": "C4.5 explanation",
+        }],
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.session_state["fraud_detection_result"] = result
+        app.run()
+
+        assert not app.exception
+        assert any(
+            "Las clasificaciones C4.5 están disponibles" in item.value
+            and "fraud model unavailable" in item.value
+            for item in app.warning
+        )
+        rendered = next(
+            call.args[0]
+            for call in dataframes.call_args_list
+            if call.kwargs.get("alt") == "Clasificaciones de transacciones del modelo C4.5"
+        )
+        assert rendered[0]["Clasificación"] == "Fraudulenta"
+        assert rendered[0]["Puntuación del modelo"] == 0.9
+
+
 def test_fraud_tool_result_in_general_chat_keeps_model_warning():
     result = {
         "final_answer": "El modelo clasificó la transacción como sospechosa.",

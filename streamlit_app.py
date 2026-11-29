@@ -946,6 +946,12 @@ with fraud_tab:
             interpretation = fraud_result.get("interpretation")
             if isinstance(interpretation, str) and interpretation.strip():
                 st.info(interpretation)
+            interpretation_error = fraud_result.get("interpretation_error")
+            if isinstance(interpretation_error, str) and interpretation_error.strip():
+                st.warning(
+                    "Las clasificaciones C4.5 están disponibles, pero no se pudo "
+                    f"generar la interpretación adicional: {interpretation_error}"
+                )
             st.dataframe(
                 [{
                     "Transacción": row["transaccion"],
