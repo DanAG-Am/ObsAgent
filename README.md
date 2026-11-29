@@ -45,14 +45,21 @@ aggregates.
   comparison, ranking and visible quality summaries are sent to the configured
   Ollama endpoint. Evolution points are queried
   through tools when needed. The panel conversation is separate from the chat.
-- **Synthetic fraud demonstration:** the separate **Fraude (demo)** view uses
-  fixed, invented transaction and incident counts by channel and the same IQR
-  convention as the portfolio anomaly tool. The rates, fences and flagged
-  outliers are illustrative only: they are not fraud probabilities, real fraud
-  detection, or a validated model. The view and tool do not use portfolio data.
-  Questions from its separate conversation send the synthetic view and prompt
-  to the configured Ollama endpoint, which may be remote. Open it from its tab
-  or the shortcut in the portfolio dashboard.
+- **C4.5 fraud detection:** upload a CSV with the model's numeric features;
+  an optional `Class` column is ignored. All rows are classified in batches
+  when the analysis button is pressed. Up to 20 transactions classified as
+  fraudulent are shown with explanations, ordered by descending model score;
+  ties follow input order. A downloadable CSV contains the classification and score for every
+  transaction, numbered in input order starting at 1. There is no row-count
+  limit, but Streamlit's configured upload-size limit still applies (200 MB by
+  default). The first analysis trains the model using `database/creditcard.csv`;
+  the model is reused until the server restarts. For more than 20 rows, no
+  automatic Ollama interpretation is requested; the separate chat sends the
+  aggregate counts, selected transaction numbers, scores, amounts, decision-path
+  feature frequencies and question to the configured Ollama endpoint, which
+  may be remote. Scores are not necessarily calibrated probabilities, and
+  feature frequencies do not establish causes. These model signals do not
+  confirm fraud or replace review.
 - **Local CSV screening:** `validar_csv_local` checks the repository's source
   CSV for structural errors, selected reconciliation rules, exact duplicate
   rows and internal MOB gaps. It does not check business-key duplicates,

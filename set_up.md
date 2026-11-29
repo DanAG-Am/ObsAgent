@@ -209,11 +209,18 @@ an overview and the following views:
   Questions can also be asked below the panel's KPI cards; these call Ollama with the selected
   KPI, filters, comparison, ranking and quality summaries. Evolution points are
   fetched through tools as needed.
-- **Fraude (demo):** displays invented transactions and incident counts with
-  IQR outliers, independent of the portfolio data. This is not validated fraud
-  detection, a fraud probability, or evidence of real fraud. Its separate chat
-  sends the synthetic view and question to the configured Ollama endpoint.
-  Open the tab directly or use the shortcut at the top of the portfolio panel.
+- **Detección de fraude:** classifies all transactions in an uploaded CSV in
+  batches using C4.5 trained from `database/creditcard.csv`. The optional
+  `Class` column is ignored. Up to 20 transactions classified as fraudulent
+  are shown with explanations, ordered by descending score and then input
+  order; a CSV download includes every classification and score in input order. The file
+  size remains subject to Streamlit's configured upload limit (200 MB by
+  default). Training occurs on the first analysis and the model is reused.
+  For files with more than 20 rows, the separate chat sends aggregate counts,
+  selected transaction numbers, scores, amounts and decision-path feature
+  frequencies to the configured Ollama endpoint. These scores are not
+  necessarily calibrated probabilities, and feature frequencies do not
+  establish causes. The model signals do not confirm fraud or replace review.
 - **Cómo funciona:** lists the registered tools and explains the current
   limitations. The agent can consult allowlisted `SKILLS/` guides using
   `consultar_skill`. Reading a guide does not execute the documented procedure;

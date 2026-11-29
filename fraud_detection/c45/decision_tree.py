@@ -262,10 +262,18 @@ class C45DecisionTree:
 
         X = validate_transactions(X, self.n_features)
 
-        probabilities = np.array([
-            self._traverse_tree(x)["probabilities"].get(1, 0.0)
-            for x in X
-        ])
+        probabilities = np.empty(len(X), dtype=float)
+        pending = [(self.tree, np.arange(len(X)))]
+        while pending:
+            node, indices = pending.pop()
+            if not len(indices):
+                continue
+            if node["type"] == "leaf":
+                probabilities[indices] = node["probabilities"].get(1, 0.0)
+                continue
+            left = X[indices, node["feature"]] <= node["threshold"]
+            pending.append((node["left"], indices[left]))
+            pending.append((node["right"], indices[~left]))
 
         return probabilities
 

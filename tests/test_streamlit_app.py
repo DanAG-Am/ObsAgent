@@ -2,6 +2,7 @@ from pathlib import Path
 import hashlib
 from io import BytesIO
 import json
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import streamlit as st
@@ -978,8 +979,10 @@ def test_explicit_pptx_request_overrides_export_refusal_when_results_are_availab
 
 def test_fraud_view_uses_real_detector_and_reports_missing_training_data():
     with (
+        TemporaryDirectory() as temp_dir,
         patch.object(QueryService, "__init__", return_value=None),
         patch.object(QueryService, "available_tools", return_value=[]),
+        patch("multi_agent_framework.fraud_detection.TRAINING_DATA_PATH", Path(temp_dir) / "missing.csv"),
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
@@ -1069,6 +1072,96 @@ def test_fraud_view_renders_classification_when_interpretation_fails():
         )
         assert rendered[0]["Clasificación"] == "Fraudulenta"
         assert rendered[0]["Puntuación del modelo"] == 0.9
+
+
+def test_fraud_upload_is_analyzed_only_on_submit_and_reused_on_rerun():
+    uploaded = BytesIO(b"example")
+    uploaded.file_id = "upload-1"
+    result = {
+        "tipo": "deteccion_fraude_c45",
+        "modelo": "C4.5",
+        "aviso": "Las clasificaciones son señales.",
+        "transacciones_analizadas": 35,
+        "resumen": {"fraudulentas": 2, "legitimas": 33},
+        "criterio_seleccion": "fraudulentas_por_puntuacion",
+        "resultados": [],
+    }
+    original_uploader = st.file_uploader
+
+    def uploader(*args, **kwargs):
+        if kwargs.get("key") == "fraud_detection_csv":
+            return uploaded
+        return original_uploader(*args, **kwargs)
+
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "detect_fraud", new_callable=AsyncMock) as agent,
+        patch.object(st, "file_uploader", side_effect=uploader),
+        patch("multi_agent_framework.fraud_detection.detect_fraud_csv", return_value=(result, b"report", [])) as analyze,
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.run()
+        analyze.assert_not_called()
+        app.button(key="run_fraud_detection").click().run()
+        assert not app.exception
+        assert any("35" in item.value and "33" in item.value for item in app.markdown)
+        assert any(call.kwargs.get("data") == b"report" for call in download.call_args_list)
+        agent.assert_not_awaited()
+        app.run()
+        analyze.assert_called_once()
+        uploaded.file_id = "upload-2"
+        app.run()
+        assert app.session_state.get("fraud_detection_result") is None
+
+
+def test_fraud_chat_receives_ranked_transactions_and_path_summary():
+    rows = [{
+        "transaccion": 100 + i,
+        "risk_level": "Fraudulent",
+        "fraud_probability": 0.9,
+        "threshold": 0.6,
+        "risk_reasons": [],
+        "explanation": "C4.5 explanation",
+        "decision_path": [{"feature": "V14"}, {"feature": "V14"}, {"feature": "V4"}],
+        "monto": float(1000 + i),
+    } for i in range(20)]
+    result = {
+        "tipo": "deteccion_fraude_c45",
+        "modelo": "C4.5",
+        "aviso": "Las clasificaciones son señales.",
+        "transacciones_analizadas": 284807,
+        "resumen": {"fraudulentas": 391, "legitimas": 284416},
+        "criterio_seleccion": "fraudulentas_por_puntuacion",
+        "resultados": rows,
+    }
+    answer = {"final_answer": "Revisa las transacciones 100 y 101.", "research_findings": {"tool_results": []}}
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=answer) as query,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.session_state["fraud_detection_result"] = result
+        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.run()
+        app.chat_input(key="fraud_chat_input").set_value("¿Qué transacciones revisar primero?").run()
+
+        assert not app.exception
+        payload = _request_payload(query.await_args)
+        context = payload["contexto_del_panel"]
+        assert payload["contexto_del_panel_recortado"] is False
+        assert context["resumen"] == result["resumen"]
+        assert context["priorizadas"] == [
+            [row["transaccion"], row["fraud_probability"], row["monto"]] for row in rows
+        ]
+        assert context["variables_en_rutas"] == {"V14": 20, "V4": 20}
+        assert "empates" in context["alcance"]
+        assert any("100 y 101" in item.value for item in app.markdown)
 
 
 def test_fraud_tool_result_in_general_chat_keeps_model_warning():
