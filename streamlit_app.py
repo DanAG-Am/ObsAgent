@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from collections import Counter
 from io import BytesIO
 from typing import Any
 
@@ -32,7 +33,7 @@ from multi_agent_framework.file_context import (
 from multi_agent_framework.fraud_detection import (
     MAX_FRAUD_TRANSACTIONS,
     TRAINING_DATA_PATH,
-    fraud_feature_names,
+    detect_fraud_csv,
 )
 from multi_agent_framework.local_validation import validate_local_csv
 from multi_agent_framework.powerpoint_report import build_presentation
@@ -437,8 +438,11 @@ def render_conversation(
     suggestions_slot = st.empty()
     suggested_question = None
     if not messages:
-        st.info("Escribe una pregunta sobre la vista actual." if dashboard else
-                "Empieza con una pregunta, por ejemplo: «¿Qué cosechas tienen la mayor tasa de morosidad?»")
+        st.info(
+            "Escribe una pregunta sobre la vista actual."
+            if dashboard or fraud_chat else
+            "Empieza con una pregunta, por ejemplo: «¿Qué cosechas tienen la mayor tasa de morosidad?»"
+        )
         suggestion_group = (
             "fraud" if fraud_chat else "dashboard" if dashboard else "portfolio"
         )
@@ -890,8 +894,8 @@ with fraud_tab:
     if fraud_tab.open:
         st.subheader("Detección de fraude con C4.5", icon=":material/security:")
         st.caption(
-            "Carga hasta 20 transacciones con las variables del modelo. Si el CSV "
-            "incluye `Class`, esa etiqueta se ignora al clasificar."
+            "Carga un CSV con las variables del modelo para clasificar todas sus "
+            "transacciones. Si incluye `Class`, esa etiqueta se ignora al clasificar."
         )
         if not TRAINING_DATA_PATH.is_file():
             st.warning(
@@ -904,45 +908,67 @@ with fraud_tab:
             type=["csv"],
             key="fraud_detection_csv",
         )
-        if uploaded_file is not None:
+        upload_id = uploaded_file.file_id if uploaded_file is not None else None
+        if st.session_state.get("fraud_upload_id") != upload_id:
+            st.session_state["fraud_upload_id"] = upload_id
+            st.session_state.pop("fraud_detection_result", None)
+            st.session_state.pop("fraud_detection_csv_result", None)
+        if uploaded_file is not None and st.button(
+            "Analizar transacciones", key="run_fraud_detection"
+        ):
+            st.session_state.pop("fraud_detection_result", None)
+            st.session_state.pop("fraud_detection_csv_result", None)
             try:
-                frame = pd.read_csv(uploaded_file)
-                if "Class" in frame.columns:
-                    frame = frame.drop(columns=["Class"])
-                features = fraud_feature_names()
-                missing = [feature for feature in features if feature not in frame.columns]
-                extra = [column for column in frame.columns if column not in features]
-                if missing or extra:
-                    details = []
-                    if missing:
-                        details.append(f"faltan campos: {', '.join(missing)}")
-                    if extra:
-                        details.append(f"campos no reconocidos: {', '.join(extra)}")
-                    st.error("El CSV no coincide con el esquema del modelo: " + "; ".join(details))
-                elif frame.empty:
-                    st.error("El CSV no contiene transacciones.")
-                elif len(frame) > MAX_FRAUD_TRANSACTIONS:
-                    st.error(
-                        f"El archivo contiene {len(frame)} filas; el límite es "
-                        f"{MAX_FRAUD_TRANSACTIONS} por análisis."
-                    )
-                elif st.button("Analizar transacciones", key="run_fraud_detection"):
-                    try:
-                        transactions = frame.loc[:, features].to_dict(orient="records")
-                        with st.spinner(
-                            "Clasificando y explicando las transacciones..."
-                        ):
-                            st.session_state["fraud_detection_result"] = asyncio.run(
-                                service.detect_fraud(transactions)
-                            )
-                    except (OSError, RuntimeError, ValueError) as error:
-                        st.error(f"No se pudo analizar el archivo: {error}")
-            except (OSError, ValueError) as error:
-                st.error(f"No se pudo leer el CSV: {error}")
+                with st.spinner("Clasificando las transacciones..."):
+                    result, report, sample = detect_fraud_csv(uploaded_file)
+                    if result["transacciones_analizadas"] <= MAX_FRAUD_TRANSACTIONS:
+                        result = asyncio.run(service.detect_fraud(sample))
+                    st.session_state["fraud_detection_result"] = result
+                    st.session_state["fraud_detection_csv_result"] = report
+            except (OSError, RuntimeError, ValueError) as error:
+                st.error(f"No se pudo analizar el archivo: {error}")
 
         fraud_result = st.session_state.get("fraud_detection_result")
+        if (
+            fraud_result and fraud_result.get("resumen")
+            and fraud_result.get("criterio_seleccion") != "fraudulentas_por_puntuacion"
+        ):
+            st.session_state.pop("fraud_detection_result", None)
+            st.session_state.pop("fraud_detection_csv_result", None)
+            fraud_result = None
+            st.info("Vuelve a analizar el archivo para ver las transacciones priorizadas.")
         if fraud_result:
             st.warning(fraud_result["aviso"])
+            summary = fraud_result.get("resumen")
+            if summary:
+                st.write(
+                    f'Transacciones analizadas: {fraud_result["transacciones_analizadas"]:,}. '
+                    f'Fraudulentas: {summary["fraudulentas"]:,}; '
+                    f'legítimas: {summary["legitimas"]:,}.'
+                )
+                if fraud_result["resultados"]:
+                    st.caption(
+                        f"Se muestran hasta {MAX_FRAUD_TRANSACTIONS} transacciones "
+                        "clasificadas como fraudulentas, ordenadas por puntuación "
+                        "descendente; los empates siguen el orden del archivo. "
+                        "El chat recibe sus números, puntuaciones, montos y un resumen "
+                        "de las variables de sus rutas de decisión."
+                    )
+                else:
+                    st.info("El modelo no clasificó ninguna transacción como fraudulenta.")
+                st.caption(
+                    "Descarga el CSV para consultar todas las clasificaciones. "
+                    "El contexto del chat se envía al servidor Ollama configurado."
+                )
+            report = st.session_state.get("fraud_detection_csv_result")
+            if report is not None:
+                st.download_button(
+                    "Descargar todas las clasificaciones",
+                    data=report,
+                    file_name="clasificaciones_fraude.csv",
+                    mime="text/csv",
+                    key="download_fraud_classifications",
+                )
             interpretation = fraud_result.get("interpretation")
             if isinstance(interpretation, str) and interpretation.strip():
                 st.info(interpretation)
@@ -963,6 +989,7 @@ with fraud_tab:
                     "Puntuación del modelo": row["fraud_probability"],
                     "Umbral": row["threshold"],
                     "Indicadores adicionales": "; ".join(row["risk_reasons"]),
+                    **({"Monto": row["monto"]} if "monto" in row else {}),
                 } for row in fraud_result["resultados"]],
                 hide_index=True,
                 alt="Clasificaciones de transacciones del modelo C4.5",
@@ -970,11 +997,32 @@ with fraud_tab:
             for row in fraud_result["resultados"]:
                 with st.expander(f"Explicación de la transacción {row['transaccion']}"):
                     st.code(row["explanation"])
+            chat_context = fraud_result
+            if summary:
+                feature_counts: Counter[str] = Counter()
+                for row in fraud_result["resultados"]:
+                    feature_counts.update({step["feature"] for step in row["decision_path"]})
+                chat_context = {
+                    "tipo": fraud_result["tipo"],
+                    "modelo": fraud_result["modelo"],
+                    "transacciones_analizadas": fraud_result["transacciones_analizadas"],
+                    "resumen": summary,
+                    "alcance": (
+                        "Hasta 20 clasificadas como fraudulentas, por puntuación "
+                        "descendente; empates en orden del archivo. No son fraudes confirmados."
+                    ),
+                    "columnas_priorizadas": ["transaccion", "puntuacion", "monto"],
+                    "priorizadas": [
+                        [row["transaccion"], row["fraud_probability"], row["monto"]]
+                        for row in fraud_result["resultados"]
+                    ],
+                    "variables_en_rutas": dict(feature_counts.most_common(5)),
+                }
             render_conversation(
                 service,
                 "fraud_messages",
-                dashboard_context=fraud_result,
-                source_path="deteccion_c45",
+                dashboard_context=chat_context,
+                source_path=f"deteccion_c45:{upload_id}",
                 widget_prefix="fraud_",
             )
 

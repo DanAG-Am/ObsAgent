@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+import numpy as np
+import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -135,3 +139,91 @@ def detect_fraud_transactions(transactions: list[dict[str, Any]]) -> dict[str, A
         "transacciones_analizadas": len(results),
         "resultados": results,
     }
+
+
+def detect_fraud_csv(
+    uploaded_file: BinaryIO, chunk_size: int = 10_000,
+) -> tuple[dict[str, Any], bytes, list[dict[str, Any]]]:
+    """Classify every CSV row in bounded batches and retain a small detailed preview."""
+    features = fraud_feature_names()
+    uploaded_file.seek(0)
+    columns = pd.read_csv(uploaded_file, nrows=0).columns.tolist()
+    missing = [feature for feature in features if feature not in columns]
+    extra = [column for column in columns if column not in features and column != "Class"]
+    if missing or extra:
+        details = []
+        if missing:
+            details.append(f"faltan campos: {', '.join(missing)}")
+        if extra:
+            details.append(f"campos no reconocidos: {', '.join(extra)}")
+        raise ValueError("El CSV no coincide con el esquema del modelo: " + "; ".join(details))
+
+    uploaded_file.seek(0)
+    output = StringIO()
+    sample_transactions: list[dict[str, Any]] = []
+    candidates: list[tuple[int, float, list[float]]] = []
+    total = 0
+    fraud_count = 0
+    classifier = None
+    for frame in pd.read_csv(uploaded_file, chunksize=chunk_size):
+        if frame.empty:
+            continue
+        numeric = frame.loc[:, features].apply(pd.to_numeric, errors="coerce")
+        values = numeric.to_numpy(dtype=float)
+        invalid = ~np.isfinite(values)
+        if invalid.any():
+            row, column = np.argwhere(invalid)[0]
+            raise ValueError(
+                f"Transacción {total + int(row) + 1}: {features[int(column)]} "
+                "debe ser numérica y finita."
+            )
+        if classifier is None:
+            classifier = load_fraud_classifier()
+        scores = classifier.model.predict_proba(values)
+        fraudulent = scores >= classifier.threshold
+        count = len(frame)
+        fraud_count += int(fraudulent.sum())
+        report = pd.DataFrame({
+            "Transacción": np.arange(total + 1, total + count + 1),
+            "Clasificación": np.where(fraudulent, "Fraudulenta", "Legítima"),
+            "Puntuación del modelo": scores,
+            "Umbral": classifier.threshold,
+        })
+        report.to_csv(output, index=False, header=total == 0)
+        for values_row in values[:max(0, MAX_FRAUD_TRANSACTIONS - len(sample_transactions))]:
+            sample_transactions.append(dict(zip(features, values_row.tolist())))
+        fraudulent_indices = np.flatnonzero(fraudulent)
+        ranked_indices = fraudulent_indices[
+            np.argsort(-scores[fraudulent_indices], kind="stable")[:MAX_FRAUD_TRANSACTIONS]
+        ]
+        candidates.extend(
+            (total + int(index) + 1, float(scores[index]), values[index].tolist())
+            for index in ranked_indices
+        )
+        candidates.sort(key=lambda candidate: (-candidate[1], candidate[0]))
+        del candidates[MAX_FRAUD_TRANSACTIONS:]
+        total += count
+    if classifier is None:
+        raise ValueError("El CSV no contiene transacciones.")
+
+    preview = [
+        {
+            "transaccion": number,
+            "monto": values[features.index("Amount")],
+            **classifier.classify_transaction(values),
+        }
+        for number, _, values in candidates
+    ]
+    result = {
+        "tipo": "deteccion_fraude_c45",
+        "modelo": "C4.5",
+        "aviso": (
+            "Las clasificaciones y puntuaciones son resultados del modelo, no una "
+            "confirmación de fraude ni una decisión operativa."
+        ),
+        "transacciones_analizadas": total,
+        "resumen": {"fraudulentas": fraud_count, "legitimas": total - fraud_count},
+        "criterio_seleccion": "fraudulentas_por_puntuacion",
+        "resultados": preview,
+    }
+    return result, output.getvalue().encode("utf-8-sig"), sample_transactions
