@@ -188,44 +188,45 @@ class FraudDetectionAgent(Agent):
         self, transactions: list[dict[str, Any]]
     ) -> dict[str, Any]:
         classification = self.detect_transactions(transactions)
-        response = chat(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "Explica brevemente las predicciones C4.5 incluidas en los "
-                        "datos. No cambies etiquetas, puntuaciones ni resultados; no "
-                        "infieras fraude ni recomiendes acciones operativas. Limítate "
-                        "a resumir los datos recibidos y recalca que son señales, no "
-                        "confirmaciones. Devuelve únicamente JSON con una clave "
-                        "interpretation de texto."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        classification, ensure_ascii=False, default=str
-                    ),
-                },
-            ],
-            temperatura=0.0,
-            num_ctx=MODEL_CONTEXT_TOKENS,
-            formato="json",
-            modelo=modelo_agente("fraud"),
-        )
         try:
+            response = chat(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Explica brevemente las predicciones C4.5 incluidas en los "
+                            "datos. No cambies etiquetas, puntuaciones ni resultados; no "
+                            "infieras fraude ni recomiendes acciones operativas. Limítate "
+                            "a resumir los datos recibidos y recalca que son señales, no "
+                            "confirmaciones. Devuelve únicamente JSON con una clave "
+                            "interpretation de texto."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            classification, ensure_ascii=False, default=str
+                        ),
+                    },
+                ],
+                temperatura=0.0,
+                num_ctx=MODEL_CONTEXT_TOKENS,
+                formato="json",
+                modelo=modelo_agente("fraud"),
+            )
             interpretation = json.loads(response.get("content", ""))
-        except (TypeError, json.JSONDecodeError) as error:
-            raise ValueError(
-                "El agente de fraude no devolvió una explicación JSON válida."
-            ) from error
-        text = (
-            interpretation.get("interpretation")
-            if isinstance(interpretation, dict)
-            else None
-        )
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("El agente de fraude no devolvió una explicación.")
+            text = (
+                interpretation.get("interpretation")
+                if isinstance(interpretation, dict)
+                else None
+            )
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("El agente de fraude no devolvió una explicación.")
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            return {
+                **classification,
+                "interpretation_error": str(error),
+            }
         return {**classification, "interpretation": text.strip()}
 
     async def execute(self, request: str) -> dict[str, Any]:

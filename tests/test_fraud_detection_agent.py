@@ -82,6 +82,30 @@ def test_fraud_agent_executes_structured_json_request():
     assert model.call_args.kwargs["modelo"] == modelo_agente("fraud")
 
 
+def test_fraud_agent_preserves_c45_classification_when_interpretation_fails():
+    from multi_agent_framework.agent_manager import FraudDetectionAgent
+
+    agent = FraudDetectionAgent()
+    result = {
+        "tipo": "deteccion_fraude_c45",
+        "aviso": "Las clasificaciones son señales.",
+        "resultados": [{"transaccion": 1, "risk_level": "Fraudulent"}],
+    }
+    with (
+        patch.object(agent, "detect_transactions", return_value=result),
+        patch(
+            "multi_agent_framework.agent_manager.chat",
+            side_effect=RuntimeError("fraud model unavailable"),
+        ),
+    ):
+        actual = agent.analyze_transactions([{"Time": 1}])
+
+    assert actual == {
+        **result,
+        "interpretation_error": "fraud model unavailable",
+    }
+
+
 def test_query_service_uses_registered_fraud_agent():
     service = QueryService.__new__(QueryService)
     service._system = Mock()
