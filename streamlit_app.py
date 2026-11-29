@@ -16,13 +16,13 @@ import streamlit as st
 
 from ChromaDB.precomputed_queries import combine_cohort_summaries
 from multi_agent_framework.agent_manager import DEFAULT_CHROMA_PATH
-from multi_agent_framework.artifact_intent import requested_artifact_type
+from multi_agent_framework.artifact_intent import requested_artifact_type, requests_csv_export
 from multi_agent_framework.brand_assets import banamex_logo_png
 from multi_agent_framework.conversation_context import (
     build_agent_request,
     conversation_source_id,
 )
-from multi_agent_framework.csv_report import build_csv_report, rows_for_export
+from multi_agent_framework.tabular_export import rows_for_export
 from multi_agent_framework.pdf_report import build_pdf_report
 from multi_agent_framework.excel_report import build_chat_excel, build_dashboard_excel
 from multi_agent_framework.file_context import (
@@ -47,7 +47,11 @@ from multi_agent_framework.query_service import KPIType, QueryService
 from multi_agent_framework.response_charts import (
     build_response_chart,
     build_uploaded_file_chart,
+    infer_uploaded_file_chart,
+    requests_bar_chart,
+    vintage_bar_chart,
 )
+from multi_agent_framework.response_validation import ANALYTICAL_TOOLS, validate_portfolio_response
 from multi_agent_framework.skill_guides import available_skill_guides
 
 
@@ -98,15 +102,20 @@ def display_metric(value: float | int | None, metric: str) -> str:
 
 
 def render_response_chart(chart: dict[str, Any]) -> None:
-    st.caption("Gráfica generada a partir de los resultados de la consulta.")
+    caption = f"Gráfica generada a partir de los resultados de la consulta: {chart['alt']}."
+    if chart.get("unit") == "%":
+        caption += " Valores expresados en porcentaje."
+    if chart.get("source_notice"):
+        caption += f" {chart['source_notice']}"
+    st.caption(caption)
     if chart["kind"] == "line":
-        st.line_chart(
-            chart["data"],
-            x=chart["x"],
-            y=chart["y"],
-            color=chart["color"],
-            alt=chart["alt"],
+        data = pd.DataFrame(chart["data"])
+        line = alt.Chart(data, mark=alt.MarkDef(type="line", point=True)).encode(
+            x=chart["x"], y=chart["y"],
         )
+        if chart.get("color"):
+            line = line.encode(color=chart["color"])
+        st.altair_chart(line, width="stretch", alt=chart["alt"])
     else:
         st.bar_chart(
             chart["data"],
@@ -144,7 +153,6 @@ ARTIFACT_DOWNLOADS = {
         "obsagent-datos.xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ),
-    "csv": ("Descargar archivo CSV", "obsagent-datos.csv", "text/csv"),
 }
 
 SUGGESTED_QUESTIONS = {
@@ -178,9 +186,9 @@ def _clear_conversation(state_key: str, prefix: str) -> None:
     version_key = f"{prefix}upload_version"
     version = st.session_state.get(version_key, 0)
     st.session_state[version_key] = version + 1
-    consent_prefix = f"{prefix}file_consent_"
+    reset_prefixes = (f"{prefix}file_consent_", f"{prefix}suggested_questions_")
     for key in list(st.session_state):
-        if key.startswith(consent_prefix):
+        if key.startswith(reset_prefixes):
             st.session_state.pop(key, None)
 
 
@@ -238,24 +246,40 @@ def _make_artifact(
     chart_spec: dict[str, Any] | None,
     tool_results: list[dict[str, Any]],
     files: list[UploadedFileContext],
+    warnings: list[str],
+    previous_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if artifact_type == "pdf":
-        data = build_pdf_report(question, answer)
+        pdf_chart = chart
+        if chart and chart_spec is None and chart.get("y") in {
+            label for metric, label in KPI_LABELS.items()
+            if metric not in NON_PERCENTAGE_METRICS
+        }:
+            pdf_chart = {**chart, "unit": "%"}
+        data = build_pdf_report(question, answer, chart=pdf_chart, warnings=warnings)
     elif artifact_type == "pptx":
         plan = asyncio.run(service.create_presentation(question, answer))
         data = build_presentation(plan, chart)
     elif artifact_type == "xlsx":
-        rows = (
+        rows = previous_rows if previous_rows is not None and not tool_results and not files else (
             rows_for_export([], files, chart)
             if chart_spec is not None and files
             else rows_for_export(tool_results, files, chart)
         )
         if chart_spec is not None and files and chart is None:
             chart = build_uploaded_file_chart(files, chart_spec)
-        data = build_chat_excel(question, answer, chart=chart, rows=rows)
-    elif artifact_type == "csv":
-        rows = rows_for_export(tool_results, files, chart)
-        data = build_csv_report(rows)
+        if not rows and chart is None:
+            raise ValueError(
+                "No hay datos tabulares disponibles para el Excel. "
+                "Adjunta una tabla o vuelve a consultar los datos que deseas exportar."
+            )
+        excel_chart = chart
+        if chart and chart_spec is None and chart.get("y") in {
+            label for metric, label in KPI_LABELS.items()
+            if metric not in NON_PERCENTAGE_METRICS
+        }:
+            excel_chart = {**chart, "unit": "%"}
+        data = build_chat_excel(question, answer, chart=excel_chart, rows=rows, warnings=warnings)
     else:
         raise ValueError(f"Formato de archivo no compatible: {artifact_type}")
     label, file_name, mime = ARTIFACT_DOWNLOADS[artifact_type]
@@ -287,6 +311,41 @@ def _render_artifact_download(
 def _requests_chart(question: str) -> bool:
     normalized = question.casefold()
     return any(term in normalized for term in ("gráfic", "grafic", "chart", "visualiza"))
+
+
+def _references_previous_results(question: str) -> bool:
+    words = re.findall(r"[a-záéíóúüñ0-9]+", question.casefold())
+    allowed = {
+        "genera", "generar", "crea", "crear", "prepara", "preparar", "haz",
+        "elabora", "elaborar", "dame", "quiero", "necesito", "exporta", "exportar",
+        "un", "una", "el", "la", "los", "las", "archivo", "con", "de", "y",
+        "en", "a", "excel", "xlsx", "csv", "estos", "esos", "esta", "esa",
+        "datos", "resultados", "análisis", "analisis", "gráfica", "grafica",
+        "anteriores", "anterior", "del",
+    }
+    return bool(
+        words and set(words) <= allowed
+        and any(word in words for word in ("estos", "esos", "esta", "esa", "anterior", "anteriores"))
+        and any(word in words for word in ("datos", "resultados", "análisis", "analisis", "gráfica", "grafica"))
+    )
+
+
+def _is_chart_reformat_request(question: str) -> bool:
+    words = re.findall(r"[a-záéíóúüñ0-9]+", question.casefold())
+    allowed = {
+        "haz", "hazme", "hacer", "genera", "generar", "crea", "crear", "prepara",
+        "preparar", "muestra", "mostrar", "pon", "cambia", "convertir", "convierte",
+        "utiliza", "usar", "usa", "visualiza", "un", "una", "el", "la", "los", "las",
+        "de", "en", "con", "a", "por",
+        "gráfico", "gráfica", "grafico", "grafica", "chart", "tipo", "bar", "barras",
+        "barra", "estos", "esos", "esta", "esa", "datos", "resultados", "análisis",
+        "analisis", "anterior", "anteriores", "mismo", "misma", "mismos", "mismas",
+        "excel", "xlsx", "archivo",
+    }
+    return bool(
+        words and set(words) <= allowed and _requests_chart(question)
+        and requests_bar_chart(question)
+    )
 
 
 def _is_artifact_choice_question(sentence: str) -> bool:
@@ -361,21 +420,23 @@ def _remove_unavailable_artifact_claims(answer: str) -> str:
         "descarga",
         "herramientas disponibles",
     )
-    sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÜ¿])|\n+", answer)
-    remaining = [
-        sentence.strip()
-        for sentence in sentences
-        if sentence.strip()
-        and not _is_artifact_choice_question(sentence)
-        and not any(
-            phrase in sentence.casefold() for phrase in workflow_phrases
-        )
-        and not (
-            any(phrase in sentence.casefold() for phrase in denial_phrases)
-            and any(term in sentence.casefold() for term in artifact_terms)
-        )
-    ]
-    return " ".join(remaining) or "El archivo solicitado se generó con la evidencia disponible."
+    remaining = []
+    for line in answer.splitlines():
+        sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÜ¿])", line)
+        kept = [
+            sentence.strip()
+            for sentence in sentences
+            if sentence.strip()
+            and not _is_artifact_choice_question(sentence)
+            and not any(phrase in sentence.casefold() for phrase in workflow_phrases)
+            and not (
+                any(phrase in sentence.casefold() for phrase in denial_phrases)
+                and any(term in sentence.casefold() for term in artifact_terms)
+            )
+        ]
+        if kept or not line.strip():
+            remaining.append(" ".join(kept))
+    return "\n".join(remaining).strip() or "El archivo solicitado se generó con la evidencia disponible."
 
 
 def select_view(view: str) -> None:
@@ -409,13 +470,12 @@ def render_conversation(
         message.pop("trace", None)
         message.pop("presentation", None)
 
-    if st.button(
+    st.button(
         "Borrar conversación",
         key=f"{prefix}clear_conversation",
         on_click=_clear_conversation,
         args=(state_key, prefix),
-    ):
-        return
+    )
 
     st.caption(
         "El historial y los archivos cargados se conservan solo durante esta "
@@ -465,6 +525,10 @@ def render_conversation(
             if chart := message.get("chart"):
                 render_response_chart(chart)
             if message["role"] == "assistant":
+                for warning in message.get("validation_warnings", []):
+                    st.warning(warning)
+                if message.get("validation_notice"):
+                    st.caption(message["validation_notice"])
                 if message.get("context_notice"):
                     st.info(message["context_notice"])
                 if message.get("artifact"):
@@ -533,6 +597,11 @@ def render_conversation(
                     tool_results,
                     prompt, KPI_LABELS, NON_PERCENTAGE_METRICS,
                 )
+                if chart and chart.get("y") in {
+                    label for metric, label in KPI_LABELS.items()
+                    if metric not in NON_PERCENTAGE_METRICS
+                }:
+                    chart = {**chart, "unit": "%"}
                 chart_spec = result.get("chart_spec")
                 needs_clarification = result.get("needs_clarification", False)
                 artifact_type = result.get("artifact_type")
@@ -540,19 +609,76 @@ def render_conversation(
                     requested_artifact_type(prompt)
                     or requested_artifact_type(artifact_question)
                 )
+                csv_only = requests_csv_export(prompt) and requested_artifact_type(prompt) is None
+                previous_evidence = None
+                if (
+                    explicit_artifact_type == "xlsx" and not tool_results
+                    and _references_previous_results(prompt) and messages
+                    and messages[-1].get("role") == "assistant"
+                    and not messages[-1].get("needs_clarification")
+                ):
+                    previous_evidence = messages[-1]
+                    if chart is None and isinstance(previous_evidence.get("chart"), dict):
+                        chart = previous_evidence["chart"]
+                        if previous_evidence.get("chart_from_file"):
+                            chart_spec = previous_evidence.get("chart_spec")
+                chart_source = None
+                if (
+                    chart is None and not tool_results and _is_chart_reformat_request(prompt)
+                    and messages and messages[-1].get("role") == "assistant"
+                    and not messages[-1].get("needs_clarification")
+                    and isinstance(messages[-1].get("chart"), dict)
+                ):
+                    chart = vintage_bar_chart(messages[-1]["chart"])
+                    if chart is not None:
+                        chart = {
+                            **chart,
+                            "source_notice": "Se reutilizaron los resultados de la consulta anterior.",
+                        }
+                        chart_source = messages[-1]
+                        if explicit_artifact_type == "xlsx":
+                            previous_evidence = chart_source
+                        needs_clarification = False
+                        if _answer_requests_clarification(answer):
+                            answer = "La gráfica utiliza los resultados de la consulta anterior."
                 chart_error = None
                 if chart_spec is not None and files:
                     try:
                         chart = build_uploaded_file_chart(files, chart_spec)
                     except ValueError as error:
                         chart_error = error
+                if chart is None and chart_error is None and files and (
+                    explicit_artifact_type == "xlsx" or artifact_type == "xlsx"
+                ):
+                    chart = infer_uploaded_file_chart(files)
+                    if chart:
+                        chart_spec = {"kind": chart["kind"], "x": chart["x"], "y": chart["y"]}
+                validation_warnings = validate_portfolio_response(
+                    prompt, answer,
+                    chart_source.get("chart_evidence", []) if chart_source else tool_results,
+                    chart if chart_spec is None or not files else None,
+                )
+                if chart and chart.get("warning"):
+                    validation_warnings.append(chart["warning"])
+                if chart_source:
+                    for warning in (
+                        *chart_source.get("validation_warnings", []),
+                        *chart_source.get("evidence_warnings", []),
+                    ):
+                        if isinstance(warning, str) and warning not in validation_warnings:
+                            validation_warnings.append(warning)
                 if chart_error or (_requests_chart(prompt) and chart is None):
                     needs_clarification = True
                     artifact_type = None
                     chart_spec = None
                     answer += (
                         "\n\nNo pude crear la gráfica con los datos disponibles. "
-                        "Indica qué columna usar como categoría y cuál como valor."
+                        + (
+                            "Indica qué columna usar como categoría y cuál como valor."
+                            if files else
+                            "Vuelve a solicitar el indicador, las cosechas y el MOB "
+                            "para consultar los resultados necesarios."
+                        )
                     )
                     st.warning(
                         str(chart_error)
@@ -569,6 +695,7 @@ def render_conversation(
                 )
                 has_available_evidence = (
                     chart is not None or bool(files) or has_research_evidence
+                    or bool(previous_evidence and previous_evidence.get("export_rows"))
                 )
                 if (
                     needs_clarification
@@ -578,6 +705,8 @@ def render_conversation(
                     and not (_requests_chart(prompt) and chart is None)
                     and not _answer_requests_clarification(answer)
                 ):
+                    needs_clarification = False
+                if csv_only:
                     needs_clarification = False
                 if needs_clarification:
                     artifact_type = None
@@ -603,6 +732,12 @@ def render_conversation(
                         artifact_type = (
                             requested_artifact_type(artifact_question) or artifact_type
                         )
+                if csv_only:
+                    artifact_type = None
+                    answer += (
+                        "\n\nLa exportación CSV ya no está disponible en este chat. "
+                        "Solicita un Excel para incluir datos, gráfica y hallazgos."
+                    )
 
                 message = {
                     "role": "assistant",
@@ -611,19 +746,76 @@ def render_conversation(
                     "chart": chart,
                     "source_id": source_id,
                     "needs_clarification": needs_clarification,
+                    "validation_warnings": validation_warnings,
+                    "export_rows": rows_for_export(tool_results, [], chart),
+                    "chart_from_file": chart_spec is not None and bool(files),
+                    "chart_spec": chart_spec if files else None,
+                    "chart_evidence": (
+                        chart_source.get("chart_evidence", []) if chart_source else [
+                            call for call in tool_results if call.get("tool") in ANALYTICAL_TOOLS
+                        ]
+                    ),
                 }
+                if any(call.get("tool") in ANALYTICAL_TOOLS for call in tool_results):
+                    message["validation_notice"] = (
+                        "Comprobación parcial de indicadores, porcentajes y períodos; "
+                        "no verifica todas las cifras ni la interpretación del texto."
+                    )
+                elif chart_source and isinstance(chart_source.get("validation_notice"), str):
+                    message["validation_notice"] = chart_source["validation_notice"]
                 if context_omitted:
                     message["context_notice"] = (
                         "Parte del historial, del contexto del panel o de los "
                         "archivos adjuntos se recortó para respetar el límite de "
                         "contexto. Si falta un dato necesario, vuelve a compartirlo."
                     )
+                elif chart_source and isinstance(chart_source.get("context_notice"), str):
+                    message["context_notice"] = chart_source["context_notice"]
+                evidence_warnings = []
+                if findings.get("dictionary_warning"):
+                    evidence_warnings.append(str(findings["dictionary_warning"]))
+                if any(
+                    isinstance(call.get("result"), dict) and "error" in call["result"]
+                    for call in tool_results
+                ):
+                    evidence_warnings.append(
+                        "No se pudieron obtener todos los resultados; la respuesta podría estar incompleta."
+                    )
+                for file in files:
+                    if file.truncated:
+                        evidence_warnings.append(
+                            f"El contenido o las filas de «{file.name}» se recortaron por límites de procesamiento."
+                        )
+                message["evidence_warnings"] = evidence_warnings
                 all_messages.append(message)
                 if artifact_type:
                     try:
                         artifact_label = ARTIFACT_DOWNLOADS[artifact_type][0]
                         generation_label = artifact_label.removeprefix("Descargar ")
                         artifact_answer = _remove_unavailable_artifact_claims(answer)
+                        if previous_evidence and artifact_type == "xlsx":
+                            previous_answer = previous_evidence.get("content")
+                            if isinstance(previous_answer, str) and previous_answer.strip():
+                                artifact_answer = _remove_unavailable_artifact_claims(previous_answer)
+                        artifact_warnings = list(validation_warnings)
+                        artifact_warnings.extend(evidence_warnings)
+                        if previous_evidence:
+                            artifact_warnings.extend(
+                                warning for warning in previous_evidence.get("validation_warnings", [])
+                                if isinstance(warning, str) and warning not in artifact_warnings
+                            )
+                            for notice_key in ("validation_notice", "context_notice"):
+                                notice = previous_evidence.get(notice_key)
+                                if isinstance(notice, str) and notice not in artifact_warnings:
+                                    artifact_warnings.append(notice)
+                            artifact_warnings.extend(
+                                warning for warning in previous_evidence.get("evidence_warnings", [])
+                                if isinstance(warning, str) and warning not in artifact_warnings
+                            )
+                        for notice_key in ("validation_notice", "context_notice"):
+                            notice = message.get(notice_key)
+                            if isinstance(notice, str):
+                                artifact_warnings.append(notice)
                         with st.spinner(f"Generando {generation_label}..."):
                             message["artifact"] = _make_artifact(
                                 service,
@@ -634,8 +826,11 @@ def render_conversation(
                                 chart_spec,
                                 tool_results,
                                 files,
+                                artifact_warnings,
+                                previous_evidence.get("export_rows") if previous_evidence else None,
                             )
-                        answer = artifact_answer
+                        if not previous_evidence:
+                            answer = artifact_answer
                         message["content"] = answer
                     except (
                         RuntimeError,
@@ -647,6 +842,10 @@ def render_conversation(
                         st.error(f"No se pudo generar el archivo: {error}")
                 st.markdown(answer)
                 render_research_notices(findings)
+                for warning in validation_warnings:
+                    st.warning(warning)
+                if message.get("validation_notice"):
+                    st.caption(message["validation_notice"])
                 if chart:
                     render_response_chart(chart)
                 if message.get("context_notice"):

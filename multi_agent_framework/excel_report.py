@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
+from copy import deepcopy
 from io import BytesIO
 from typing import Any
 
@@ -11,13 +15,14 @@ from openpyxl.chart import BarChart, LineChart, Reference, ScatterChart, Series
 from openpyxl.chart.axis import NumericAxis, TextAxis
 from openpyxl.chart.data_source import NumFmt
 from openpyxl.drawing.image import Image as SpreadsheetImage
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.worksheet import Worksheet
 
 from .brand_assets import banamex_logo_png
 
 
 MAX_CELL_CHARS = 32_000
+TEXT_CHUNK_CHARS = 700
 
 
 def _add_logo(sheet: Worksheet, anchor: str = "D1") -> None:
@@ -30,6 +35,11 @@ def _add_logo(sheet: Worksheet, anchor: str = "D1") -> None:
 
 
 def _append(sheet: Worksheet, values: list[Any]) -> None:
+    values = [
+        json.dumps(value, ensure_ascii=False, default=str)
+        if isinstance(value, (dict, list)) else value
+        for value in values
+    ]
     for value in values:
         if isinstance(value, str) and (
             ILLEGAL_CHARACTERS_RE.search(value) or len(value) > MAX_CELL_CHARS
@@ -42,8 +52,11 @@ def _append(sheet: Worksheet, values: list[Any]) -> None:
 
 
 def _add_text(sheet: Worksheet, label: str, text: str) -> None:
-    for index in range(0, len(text), MAX_CELL_CHARS):
-        _append(sheet, [label if index == 0 else f"{label} (continuación)", text[index:index + MAX_CELL_CHARS]])
+    for index in range(0, len(text), TEXT_CHUNK_CHARS):
+        _append(sheet, [
+            label if index == 0 else f"{label} (continuación)",
+            text[index:index + TEXT_CHUNK_CHARS],
+        ])
     if not text:
         _append(sheet, [label, ""])
 
@@ -74,73 +87,87 @@ def _add_chat_chart(workbook: Workbook, chart_data: dict[str, Any]) -> None:
     y_key = chart_data.get("y")
     color_key = chart_data.get("color")
     if (
-        not isinstance(rows, list) or not rows
+        chart_data.get("kind") not in {"line", "bar"}
+        or not isinstance(rows, list) or not rows
         or not isinstance(x_key, str) or not isinstance(y_key, str)
+        or (color_key is not None and not isinstance(color_key, str))
         or any(not isinstance(row, dict) for row in rows)
     ):
         raise ValueError("La gráfica no contiene datos compatibles con Excel.")
 
-    sheet = workbook.create_sheet("Gráfica")
-    if isinstance(color_key, str):
-        categories: list[str] = []
-        series_names: list[str] = []
-        values: dict[str, dict[str, float]] = {}
-        for row in rows:
-            category = str(row.get(x_key))
-            series_name = str(row.get(color_key))
-            value = row.get(y_key)
-            if (
-                category == "None" or series_name == "None"
-                or isinstance(value, bool) or not isinstance(value, (int, float))
-            ):
-                raise ValueError("La gráfica contiene categorías o valores no compatibles.")
-            if category not in categories:
-                categories.append(category)
-            if series_name not in series_names:
-                series_names.append(series_name)
-            series_values = values.setdefault(series_name, {})
-            if category in series_values:
-                raise ValueError(
-                    "La gráfica contiene valores repetidos para la misma categoría y serie."
-                )
-            series_values[category] = float(value)
+    categories: list[str] = []
+    values: dict[str, dict[str, float]] = {}
+    numeric_mob = chart_data.get("kind") == "line" and x_key == "MOB"
+    for row in rows:
+        category_value = row.get(x_key)
+        series_name = row.get(color_key) if color_key else y_key
+        value = row.get(y_key)
+        if (
+            category_value is None or series_name is None
+            or isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError("La gráfica contiene categorías o valores no compatibles.")
+        if numeric_mob and (
+            isinstance(category_value, bool) or not isinstance(category_value, int)
+        ):
+            raise ValueError("La gráfica de MOB requiere meses enteros.")
+        category, name = str(category_value), str(series_name)
+        if category not in categories:
+            categories.append(category)
+        series_values = values.setdefault(name, {})
+        if category in series_values:
+            raise ValueError("La gráfica contiene valores repetidos para la misma categoría y serie.")
+        series_values[category] = float(value)
 
-        _append(sheet, [x_key, *series_names])
-        for category in categories:
-            _append(sheet, [
-                category, *(values.get(name, {}).get(category) for name in series_names)
-            ])
-        chart = LineChart() if chart_data.get("kind") == "line" else BarChart()
+    if numeric_mob:
+        min_mob, max_mob = min(map(int, categories)), max(map(int, categories))
+        if max_mob - min_mob > 5000:
+            raise ValueError("El rango de meses de la gráfica es demasiado amplio para Excel.")
+        categories = [str(mob) for mob in range(min_mob, max_mob + 1)]
+    sheet = workbook.create_sheet("Gráfica")
+    _append(sheet, [x_key, *values])
+    for category in categories:
+        _append(sheet, [
+            int(category) if numeric_mob else category,
+            *(points.get(category) for points in values.values()),
+        ])
+    if numeric_mob:
+        chart = ScatterChart(scatterStyle="lineMarker")
+        for index, name in enumerate(values, start=2):
+            x_values = Reference(sheet, min_col=1, min_row=2, max_row=len(categories) + 1)
+            y_values = Reference(sheet, min_col=index, min_row=2, max_row=len(categories) + 1)
+            series = Series(y_values, x_values, title=name)
+            series.marker.symbol = "circle"
+            chart.series.append(series)
+    else:
+        chart = LineChart() if chart_data["kind"] == "line" else BarChart()
         chart.add_data(
-            Reference(sheet, min_col=2, max_col=len(series_names) + 1,
+            Reference(sheet, min_col=2, max_col=len(values) + 1,
                       min_row=1, max_row=len(categories) + 1),
             titles_from_data=True,
         )
         chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=len(categories) + 1))
-        chart.legend = None if len(series_names) == 1 else chart.legend
-    else:
-        _append(sheet, [x_key, y_key])
-        for row in rows:
-            value = row.get(y_key)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError("La gráfica contiene un valor que no es numérico.")
-            _append(sheet, [row.get(x_key), value])
-        chart = LineChart() if chart_data.get("kind") == "line" else BarChart()
-        chart.add_data(
-            Reference(sheet, min_col=2, min_row=1, max_row=len(rows) + 1),
-            titles_from_data=True,
-        )
-        chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=len(rows) + 1))
-        chart.legend = None
+    chart.legend = None if len(values) == 1 else chart.legend
+    chart.display_blanks = "gap"
 
     chart.title = y_key
-    chart.x_axis.title = x_key
-    chart.y_axis.title = y_key
+    if numeric_mob:
+        x_axis = NumericAxis(axId=10, crossAx=20, axPos="b", title=x_key)
+        y_axis = NumericAxis(axId=20, crossAx=10, title=y_key)
+    else:
+        x_axis = TextAxis(axId=10, crossAx=100, axPos="b", title=x_key)
+        y_axis = NumericAxis(axId=100, crossAx=10, title=y_key)
     chart.width, chart.height = 20, 10
-    if "%" in y_key or "tasa" in y_key.casefold():
-        chart.y_axis.numFmt = NumFmt(formatCode='0.00"%"')
+    if chart_data.get("unit") == "%":
+        y_axis.numFmt = NumFmt(formatCode='0.00"%"')
+        y_axis.title = f"{y_key} (%)"
+    chart.x_axis = x_axis
+    chart.y_axis = y_axis
     _add_logo(sheet)
     sheet.add_chart(chart, "D4")
+    summary = workbook["Hallazgos"]
+    summary.add_chart(deepcopy(chart), f"A{summary.max_row + 3}")
     sheet.auto_filter.ref = sheet.dimensions
 
 
@@ -149,15 +176,44 @@ def build_chat_excel(
     answer: str,
     chart: dict[str, Any] | None = None,
     rows: list[dict[str, Any]] | None = None,
+    warnings: list[str] | None = None,
 ) -> bytes:
     workbook = Workbook()
     sheet = workbook.active
     assert sheet is not None
-    sheet.title = "Respuesta"
+    sheet.title = "Hallazgos"
     _add_logo(sheet)
-    _append(sheet, ["Campo", "Contenido"])
-    _add_text(sheet, "Pregunta", question)
-    _add_text(sheet, "Respuesta", answer)
+    _append(sheet, ["Sección", "Contenido"])
+    _append(sheet, ["Hallazgos", ""])
+    for line in answer.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        heading = re.fullmatch(r"(?:#{1,6}\s+(.+?)|\*\*(.+?)\*\*:?)", line)
+        if heading:
+            title = (heading.group(1) or heading.group(2)).rstrip(":")
+            if title.casefold() != "hallazgos":
+                _append(sheet, [title, ""])
+            continue
+        line = re.sub(r"^(?:[-*]\s+|\d+[.)]\s+)", "", line)
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
+        _add_text(sheet, "", line)
+    notices = list(warnings or [])
+    if chart and isinstance(chart.get("warning"), str) and chart["warning"] not in notices:
+        notices.append(chart["warning"])
+    if chart is None:
+        notices.append("No hay una gráfica compatible; indica las columnas para generarla.")
+    for notice in notices:
+        _add_text(sheet, "Aviso", notice)
+    _add_text(sheet, "Consulta", question)
+    for row in sheet.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+        value = row[1].value
+        if isinstance(value, str):
+            sheet.row_dimensions[row[0].row].height = min(200, max(24, 15 * (len(value) // 65 + 1)))
+        if row[0].value:
+            row[0].font = Font(bold=True, color="0B2030")
     if rows:
         data_sheet = workbook.create_sheet("Datos")
         columns = list(dict.fromkeys(key for row in rows for key in row))
@@ -169,9 +225,7 @@ def build_chat_excel(
         data_sheet.auto_filter.ref = data_sheet.dimensions
     if chart is not None:
         _add_chat_chart(workbook, chart)
-        workbook.active = workbook.sheetnames.index("Gráfica")
-    elif rows:
-        workbook.active = workbook.sheetnames.index("Datos")
+    workbook.active = workbook.sheetnames.index("Hallazgos")
     return _finish(workbook)
 
 

@@ -10,11 +10,16 @@ def test_chat_excel_preserves_long_text_and_treats_formulas_as_text():
     answer = "A" * 32001
     data = build_chat_excel(question, answer)
     workbook = load_workbook(BytesIO(data), data_only=False)
-    sheet = workbook["Respuesta"]
-    assert workbook.sheetnames == ["Respuesta"]
-    assert sheet["B2"].value == question
-    assert sheet["B2"].data_type == "s"
-    assert sheet["B3"].value + sheet["B4"].value == answer
+    sheet = workbook["Hallazgos"]
+    assert workbook.sheetnames == ["Hallazgos"]
+    question_cell = next(row[1] for row in sheet if row[0].value == "Consulta")
+    assert question_cell.value == question
+    assert question_cell.data_type == "s"
+    answer_chunks = [
+        row[1].value for row in sheet
+        if row[0].value in (None, " (continuación)") and isinstance(row[1].value, str)
+    ]
+    assert "".join(answer_chunks) == answer
     assert all("NO VERIFICADO" not in str(value) for row in sheet.values for value in row)
     assert len(sheet._images) == 1
     workbook.close()
@@ -36,11 +41,30 @@ def test_chat_excel_exports_tabular_rows_and_requested_chart():
     )
     workbook = load_workbook(BytesIO(data), data_only=False)
 
-    assert workbook.sheetnames == ["Respuesta", "Datos", "Gráfica"]
-    assert workbook.active.title == "Gráfica"
+    assert workbook.sheetnames == ["Hallazgos", "Datos", "Gráfica"]
+    assert workbook.active.title == "Hallazgos"
     assert workbook["Datos"]["A2"].value == "A"
     assert workbook["Gráfica"]._charts[0].title.tx.rich.p[0].r[0].t == "rate"
     assert len(workbook["Gráfica"]._images) == 1
+    workbook.close()
+
+
+def test_chat_excel_keeps_numeric_mob_gaps_and_percentage_units():
+    chart = {
+        "kind": "line", "x": "MOB", "y": "Morosidad", "color": "Cosecha", "unit": "%",
+        "data": [
+            {"MOB": 2, "Cosecha": "202401", "Morosidad": 1.97},
+            {"MOB": 0, "Cosecha": "202401", "Morosidad": 0.0},
+        ],
+    }
+    workbook = load_workbook(BytesIO(build_chat_excel("Consulta", "Hallazgo", chart=chart)))
+    sheet = workbook["Gráfica"]
+    assert [sheet.cell(row, 1).value for row in range(2, 5)] == [0, 1, 2]
+    assert sheet["B3"].value is None
+    plot = workbook["Hallazgos"]._charts[0]
+    assert plot.display_blanks == "gap"
+    assert plot.y_axis.numFmt.formatCode == '0.00"%"'
+    assert plot.series[0].xVal.numRef.f == "'Gráfica'!$A$2:$A$4"
     workbook.close()
 
 
@@ -60,6 +84,33 @@ def test_dashboard_excel_preserves_null_zero_and_percent_units():
     assert workbook["Evolución"]["C3"].value == 0.125
     assert workbook["Evolución"]["C3"].number_format == "0.00%"
     assert len(workbook["Gráficas"]._charts) == 2
+    workbook.close()
+
+
+def test_excel_opens_with_readable_insights_chart_and_warnings():
+    chart = {
+        "kind": "bar", "x": "Segmento", "y": "Ventas", "unit": None,
+        "data": [{"Segmento": "A", "Ventas": 20}, {"Segmento": "B", "Ventas": 10}],
+    }
+    data = build_chat_excel(
+        "Compara segmentos",
+        "### Hallazgos\n- El segmento A vende el doble que B.\n"
+        "### Acciones sugeridas\n- Revisar el desempeño de B.",
+        chart=chart, rows=chart["data"], warnings=["La cobertura es parcial."],
+    )
+    workbook = load_workbook(BytesIO(data))
+    sheet = workbook.active
+    assert sheet.title == "Hallazgos"
+    values = [cell.value for row in sheet for cell in row if isinstance(cell.value, str)]
+    assert "El segmento A vende el doble que B." in values
+    assert "Revisar el desempeño de B." in values
+    assert "La cobertura es parcial." in values
+    assert sheet["B3"].alignment.wrap_text
+    assert len(sheet._charts) == 1
+    assert sheet._charts[0].anchor._from.col == 0
+    assert sheet._charts[0].anchor._from.row > sheet.max_row - 1
+    assert workbook["Datos"]["B2"].value == 20
+    assert not any("###" in value or "**" in value for value in values)
     workbook.close()
 
 
