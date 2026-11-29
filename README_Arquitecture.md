@@ -1,161 +1,271 @@
-# ObsAgent architecture
+# ObsAgent Architecture
 
-ObsAgent combines a Streamlit frontend, local ChromaDB collections, and an
-Ollama-backed agent with deterministic analytical tools. For installation and
-end-to-end startup, see [set_up.md](./set_up.md).
+ObsAgent combines a Streamlit frontend, local ChromaDB collections,
+deterministic portfolio queries, and Ollama-backed agents. It is organized so
+that user interface concerns, agent orchestration, model configuration, data
+calculations, fraud classification, and report generation remain separate.
 
-## Application flow
+For setup and runnable commands, see [set_up.md](./set_up.md).
+
+## Application entry points
+
+`streamlit_app.py` creates five Streamlit tabs:
+
+| Tab | Main responsibility |
+|---|---|
+| Inicio | Navigation and project overview |
+| Cómo funciona | Registered tools, agent flow, guides, dictionary, and limits |
+| Conversar con ObsAgent | Multi-agent chat and local file attachments |
+| Panel de cartera | Deterministic dashboard queries and dashboard chat |
+| Detección de fraude | C4.5 batch classification and downloadable results |
+
+The sidebar accepts a custom ChromaDB directory. The app creates
+`QueryService(chroma_path)`, cached by the Streamlit data-resource cache.
+Dashboard snapshots and cohorts are cached separately for five minutes.
+
+## Core components
 
 ```text
-Streamlit chat / dashboard question ──► MultiAgentSystem
-                                        ├─ Orchestrator ──► research routing
-                                        ├─ Researcher ──► tools and ChromaDB
-                                        └─ Builder ──► final answer
-Researcher ──► FraudDetectionAgent ──► C4.5 predictions + Ollama explanation
-Streamlit dashboard ──► deterministic KPI functions
+Streamlit
+  ├── Chat ───────────────► QueryService ──► MultiAgentSystem
+  ├── Dashboard ──────────► QueryService ──► precomputed_queries.py
+  └── Fraud CSV tab ──────► fraud_detection.py + FraudDetectionAgent
+
+MultiAgentSystem
+  ├── Orchestrator ── decides whether evidence is needed
+  ├── Researcher ──── bounded tool-calling loop
+  ├── FraudDetector ─ C4.5 classification and Ollama explanation
+  └── Builder ─────── Spanish answer and artifact request
 ```
 
-The Orchestrator uses a small model to decide whether research is needed and
-can skip the Researcher for requests that need no portfolio or file evidence.
-Researcher, Builder, FraudDetectionAgent, and Orchestrator can each use a
-separately configured Ollama model. Fraud predictions remain C4.5 outputs; its
-Ollama model only explains them. There is no translation stage. Custom
-workflows can replace agents. The `SKILLS/` documents are not loaded or
-executed automatically. The model may call `consultar_skill` to read an
-allowlisted guide or one of its sections. The guides are instructions, not
-data evidence or implementations; using one does not mean its procedure was
-completed. Selected guide content is sent to the configured Ollama endpoint,
-which may be remote. Tool results stay within the request workflow and are
-omitted from responses and report downloads.
-Reports are downloaded locally; there is no email or external distribution.
+### Streamlit frontend
+
+`streamlit_app.py` owns tab navigation, widget state, conversation rendering,
+file uploads, dashboard controls, charts, downloads, and report dispatch.
+
+It uses `QueryService` for direct portfolio queries and for multi-agent chat.
+Dashboard calculations run locally and do not call Ollama. Dashboard chat adds
+the selected indicator, filters, ranking, comparison, evolution, and quality
+summaries to the conversation request.
+
+### QueryService
+
+`multi_agent_framework/query_service.py` is the high-level integration API.
+It:
+
+- creates and switches the `MultiAgentSystem` for a ChromaDB source;
+- sends chat queries to the agent workflow;
+- executes portfolio KPIs, cohorts, dimensions, rankings, comparisons, and alerts;
+- exposes registered agent tools;
+- detects fraud through the fraud agent;
+- requests PowerPoint generation.
+
+The service is the bridge between Streamlit and the implementation modules.
+Direct query methods call Python functions in `ChromaDB/precomputed_queries.py`.
+
+## Multi-agent workflow
+
+`multi_agent_framework/agent_manager.py` defines the agents and orchestration.
+
+### Orchestrator
+
+The Orchestrator receives the conversation request and returns a JSON boolean,
+`needs_research`. It skips the Researcher for greetings or requests that can be
+answered entirely from existing context. Ambiguous requests normally route to
+research.
+
+The Orchestrator can use a dedicated Ollama model.
 
 ### Researcher
 
-`ResearcherAgent` runs a bounded tool-calling loop. The model chooses among
-registered tools, but Python runs their handlers. The handlers call the
-validated analytical functions in `ChromaDB/precomputed_queries.py`; model
-output is not used as a KPI calculation or arbitrary database query.
+The Researcher runs a tool-calling loop limited to `MAX_ITERATIONS = 8`.
+The model chooses a tool and arguments, but the application executes a Python
+handler with a JSON schema. Tool output is individually and cumulatively
+bounded before it is included in the model context.
 
-The registered tools are:
+Registered tools are:
 
 | Tool | Purpose |
 |---|---|
-| `consultar_diccionario` | Read a complete source-variable definition. |
-| `validar_csv_local` | Screen the local CSV structure and selected reconciliations without verifying the database aggregates. |
-| `consultar_skill` | Read a skill guide or section; does not execute its procedure. |
-| `portfolio_kpis` | Portfolio measures and derived KPIs, with optional filters. |
-| `cohort_curve` | KPI results grouped by vintage and month-on-book. |
-| `kpis_by_dimension` | KPI results grouped by a supported dimension. |
+| `portfolio_kpis` | Calculate portfolio measures and derived KPIs. |
+| `cohort_curve` | Return deterministic results by vintage and MOB. |
+| `kpis_by_dimension` | Group KPIs by a supported portfolio dimension. |
 | `vintage_comparison` | Compare two vintages at the same MOB. |
 | `segment_ranking` | Rank groups by a supported metric. |
-| `anomaly_candidates` | Find IQR-based outliers for a metric and dimension. |
-| `detectar_fraude` | Score up to 20 transactions with the C4.5 classifier and explain its predictions with the FraudDetectionAgent. |
+| `anomaly_candidates` | Find IQR-based outliers for a dimension and metric. |
+| `detectar_fraude` | Classify up to 20 transactions with C4.5 and an explanation. |
+| `validar_csv_local` | Check source CSV structure and selected reconciliations. |
+| `consultar_diccionario` | Read a complete variable definition. |
+| `consultar_skill` | Read an allowlisted skill-guide section. |
 
-`MAX_ITERATIONS` limits the tool-call loop. Individual and cumulative tool
-results are bounded to control how much data is sent back to the model.
-Every research request includes short dictionary definitions for vintage, MOB,
-accounts, revenue and total expenses. The full source definitions can be
-retrieved individually. Missing or invalid dictionary files produce a visible
-warning; the dictionary is context, not verification of the database.
+Portfolio tool handlers call `ChromaDB/precomputed_queries.py`. The language
+model never supplies SQL or unrestricted ChromaDB expressions. Numeric
+calculations happen in Python.
 
-`ResearcherAgent` returns research and tool results to the Builder, which writes
-the final answer in Spanish. When a tool returns grouped results or a
-comparison, the chat can render those values as a chart alongside the answer.
-Tool results are used internally by the Builder but are not shown in the chat.
+The dictionary supplies short context by default and supports complete field
+definitions on demand. It describes the source; it does not verify current
+database records or query results.
 
-## Data flow and responsibilities
+Skill guides are read-only instructions in `SKILLS/`. `consultar_skill`
+returns guide content but does not execute or verify a documented procedure.
 
-Two persistent collections are required in `ChromaDB/chroma_data/`:
+### Fraud detector
 
-- `base_cards_sintetica`: source records ingested from the CSV.
-- `base_cards_sintetica_aggregates`: records materialized for deterministic
-  KPI and analytical queries.
+`multi_agent_framework/fraud_detection.py` processes uploaded CSV files.
+It validates the model's numeric columns, applies C4.5 in bounded batches, and
+creates a complete CSV download and a prioritized preview.
 
-The source ingestion and aggregation logic is in `ChromaDB/ingest_csv.py` and
-`ChromaDB/precomputed_queries.py`. The language model selects tools and
-summarizes evidence; Python validates filters and calculates metrics.
+`FraudDetectionAgent` combines C4.5 output with Ollama explanation text.
+The C4.5 classifier remains the source of classification and score. The model
+does not confirm fraud and does not replace the decision tree's result.
 
-The Streamlit app has two paths:
+The full CSV flow accepts 10,000-row batches. It shows at most 20 fraudulent
+transactions, sorted by descending score with stable input-order ties.
 
-- **Ask ObsAgent** sends the current prompt and previous user/assistant exchange
-  to the multi-agent workflow. Complete role-associated turns are retained in
-  session state and bounded before each request; when older context is omitted,
-  the model receives an omission flag and the interface notifies the user.
-  Conversations are segregated by ChromaDB path, panel context, and authorized
-  attachments. The agent chooses whether to create a PDF, PPTX, XLSX, or CSV
-  only when the user explicitly requests one. Up to three CSV, XLSX, PDF, or
-  TXT files can be analyzed after explicit per-file consent to send extracted
-  text to the configured Ollama endpoint. Combined attachment context is
-  limited to 6,000 characters; PDF extraction is limited to 20 text-extractable
-  pages and does not apply OCR.
-- **Portfolio dashboard** calls `QueryService` for KPIs and vintage rankings.
-  Those deterministic calls do not require Ollama and only run when the
-  dashboard tab is selected. Questions submitted there also send the selected
-  KPI, filters and displayed ranking to Ollama; evolution points are requested
-  through tools. Follow-ups include only context for the same view, filters,
-  and data source. Visible segment filters default to all segments and affect all panel
-  results. The comparator aligns vintages on a common MOB; the quality check
-  flags observed internal gaps and applies a user-specified minimum only to
-  a selected MOB.
-  Optional delinquency alerts require a vintage, MOB and user-specified
-  minimum accounts. They compare all eligible product, channel or strategy
-  groups using split-median IQR, preserving the rate numerator and denominator;
-  fewer than four peers or a zero IQR produces no classification. The alerts
-  are exploratory, not fraud detection.
-- **Fraude (demo)** displays fixed synthetic channel counts and IQR outliers
-  without querying the portfolio for the analysis. Its separate chat sends
-  that synthetic view and the question to the configured Ollama endpoint.
-  This is not a validated detector or evidence of real fraud.
+### Builder
 
-Chats, attachments, pending clarifications, and generated files are held only
-in the active Streamlit session, not in ChromaDB or another persistent
-conversation store. Clearing the conversation removes those session values;
-otherwise they expire when the session ends or the server restarts. Uploaded
-files are parsed in memory, and their extracted text is withheld from Ollama
-until the user authorizes each file. The configured endpoint may be remote.
+The Builder receives the original request and Researcher response. It returns:
+
+- a Spanish answer;
+- whether clarification is required;
+- an optional explicit artifact format: `pdf`, `xlsx`, `pptx`, or `csv`;
+- an optional attached-file chart specification.
+
+The Builder only selects an artifact when the user explicitly requests one.
+Streamlit recognizes the request and generates the local file. The application
+does not email or publish reports.
+
+## Conversation and source context
+
+`multi_agent_framework/conversation_context.py` builds source-bounded requests
+for Ollama.
+
+It preserves user/assistant role pairs, isolates history by ChromaDB source,
+panel context, and authorized attachment set, and applies:
+
+- 12,000-character maximum agent request;
+- 4,000-character maximum current question;
+- 3,000-character maximum history;
+- 2,000-character maximum panel context;
+- 6,000-character maximum attachment context.
+
+When content is omitted or compacted, it marks the omission in the request.
+The UI can then tell the user that older context was excluded.
+
+Chats and uploads remain only in Streamlit session state. They are not written
+to ChromaDB or an application database. Clearing the conversation removes
+session chat state, attachments, clarifications, and generated artifacts.
+
+## File attachments and reports
+
+`file_context.py` parses in-memory CSV, XLSX, PDF, and TXT uploads. Each file
+is limited to 10 MB and the chat accepts at most three files. PDFs are limited
+to 20 text-extractable pages; image-only PDFs do not use OCR.
+
+`response_charts.py` can build charts from validated portfolio tool results or
+authorized attachment tables.
+
+Report modules generate artifacts locally:
+
+| Module | Output |
+|---|---|
+| `pdf_report.py` | In-memory PDF report |
+| `excel_report.py` | Chat or dashboard XLSX workbook |
+| `csv_report.py` | Tabular CSV export |
+| `powerpoint_report.py` | PPTX presentation from a validated slide plan |
+
+`artifact_intent.py` provides a fallback for explicit PDF, PPTX, XLSX, and CSV
+generation requests. The Builder remains responsible for substantive format
+selection, while the UI executes the export.
+
+## Data and ChromaDB
+
+Two persistent collections are required:
+
+- `base_cards_sintetica`: source rows ingested from
+  `database/base_cards_sintetica.csv`;
+- `base_cards_sintetica_aggregates`: business-grain aggregates used by KPI
+  functions and the dashboard.
+
+`ChromaDB/ingest_csv.py` upserts source rows and uses stable row IDs.
+`ChromaDB/precomputed_queries.py` rebuilds aggregates and implements:
+
+- filter validation;
+- vintage and MOB handling;
+- KPI and measure calculations;
+- cohort curves;
+- dimension grouping;
+- vintage comparisons;
+- segment rankings;
+- IQR anomaly and portfolio-alert calculations;
+- dashboard snapshots and cache-friendly summary helpers.
+
+The language model can select tools but cannot perform calculations or alter
+the collection directly.
+
+## Ollama configuration
+
+`multi_agent_framework/agentlib/ollama.py` resolves the Ollama endpoint and
+agent models.
+
+Endpoint precedence is:
+
+1. `OLLAMA_DESTINO` plus `OLLAMA_URL_<DESTINO>`;
+2. `OLLAMA_BASE_URL` from the environment;
+3. `OLLAMA_BASE_URL` from `.env`;
+4. `http://localhost:11434`.
+
+If `OLLAMA_DESTINO=TEC`, the app uses `OLLAMA_URL_TEC`.
+
+Model resolution supports dedicated variables:
+
+- `OLLAMA_MODEL_ORCHESTRATOR`
+- `OLLAMA_MODEL_RESEARCHER`
+- `OLLAMA_MODEL_FRAUD`
+- `OLLAMA_MODEL_BUILDER`
+
+Each dedicated setting falls back to the Ollama model selected by `CHAT_MODEL`,
+then legacy `OLLAMA_MODEL`.
+
+The Ollama client sends prompts and authorized attachment excerpts over HTTP.
+It does not add endpoint authentication or HTTPS support.
 
 ## Main implementation files
 
 | File | Responsibility |
 |---|---|
-| `streamlit_app.py` | Chat UI, dashboard controls, and Streamlit session history. |
-| `multi_agent_framework/agent_manager.py` | Agent roles, prompts, tool schemas, handlers, and orchestration. |
-| `multi_agent_framework/query_service.py` | Direct async access to KPI, ranking, comparison, and semantic query methods. |
-| `multi_agent_framework/skill_guides.py` | Allowlisted, read-only access to skill guide sections. |
-| `multi_agent_framework/variable_dictionary.py` | Reads and validates the local source-variable dictionary. |
-| `multi_agent_framework/display_labels.py` | Spanish labels for tools and evidence without changing stored identifiers. |
-| `multi_agent_framework/local_validation.py` | Read-only CSV schema and selected reconciliation checks. |
-| `multi_agent_framework/fraud_demo.py` | Fixed synthetic incident rates and IQR demonstration. |
-| `multi_agent_framework/pdf_report.py` | In-memory PDF reports from chat questions and answers. |
-| `multi_agent_framework/excel_report.py` | In-memory chat and dashboard Excel workbooks. |
-| `multi_agent_framework/csv_report.py` | CSV exports from structured query and attachment rows. |
-| `multi_agent_framework/file_context.py` | Bounded in-memory extraction for CSV, XLSX, PDF, and TXT attachments. |
-| `multi_agent_framework/conversation_context.py` | Role-preserving history, source isolation, and model-context limits. |
-| `multi_agent_framework/powerpoint_report.py` | PPTX generation from agent-authored slide plans and available charts. |
-| `multi_agent_framework/response_charts.py` | Builds chat charts from validated tool results or authorized tables. |
-| `multi_agent_framework/agentlib/ollama.py` | Ollama HTTP client and model/endpoint configuration. |
-| `ChromaDB/ingest_csv.py` | CSV ingestion into the source collection. |
-| `ChromaDB/precomputed_queries.py` | Aggregates, filter validation, and deterministic analysis functions. |
+| `streamlit_app.py` | Streamlit tabs, state, widgets, dashboard, chat, and downloads |
+| `multi_agent_framework/query_service.py` | Public integration API |
+| `multi_agent_framework/agent_manager.py` | Agent roles, prompts, tools, and orchestration |
+| `multi_agent_framework/conversation_context.py` | Source isolation and bounded chat context |
+| `multi_agent_framework/fraud_detection.py` | Batch C4.5 CSV classification |
+| `multi_agent_framework/file_context.py` | In-memory attachment extraction |
+| `multi_agent_framework/local_validation.py` | Source CSV validation |
+| `multi_agent_framework/variable_dictionary.py` | Source-variable dictionary |
+| `multi_agent_framework/skill_guides.py` | Allowlisted read-only skill access |
+| `multi_agent_framework/display_labels.py` | Spanish labels for UI and evidence |
+| `multi_agent_framework/response_charts.py` | Chat and attachment charts |
+| `multi_agent_framework/agentlib/ollama.py` | Model and endpoint resolution |
+| `ChromaDB/ingest_csv.py` | Source collection ingestion |
+| `ChromaDB/precomputed_queries.py` | Aggregate creation and deterministic analysis |
 
-## Extending the system
+## Extending the architecture
 
-To change how an agent reasons or communicates, edit its system prompt in
-`multi_agent_framework/agent_manager.py`. In particular, to ask the user a
-clarifying question instead of assuming missing input:
+### Add an agent
 
-1. Add a Researcher instruction that identifies required details, asks one
-   concise question when they are unclear, and avoids making tool calls until
-   the user answers.
-2. Update the Builder instruction to preserve the clarification question.
-3. Keep the Streamlit context limits large enough for the user response and
-   prior clarification to fit; the interface must surface any omitted context.
+1. Add or implement the agent class and role.
+2. Register it in `setup_multi_agent_system`.
+3. Update the orchestration path in `MultiAgentSystem`.
+4. Rebuild direct or UI-facing behavior in `QueryService` if needed.
 
-To add data-analysis capability, first implement a validated Python function
-in `ChromaDB/precomputed_queries.py`. Then import and register it in
-`ResearcherAgent._build_tools` with a JSON schema, handler, and prompt guidance.
-Expose it in `QueryService` or `streamlit_app.py` only if direct API or dashboard
-access is also needed. Do not give the model arbitrary SQL or direct
-unrestricted ChromaDB access.
+### Add a portfolio capability
 
-For runnable commands, requirements, data expectations, Ollama setup, and
-custom agent registration, see [set_up.md](./set_up.md).
+1. Implement filter validation and deterministic calculation in
+   `ChromaDB/precomputed_queries.py`.
+2. Add an `AgentTool` and handler in `ResearcherAgent._build_tools`.
+3. Add prompt guidance for when and how to use the tool.
+4. Expose a direct method in `QueryService` or controls in `streamlit_app.py`
+   only if outside the chat workflow is required.
+
+Keep SQL, arbitrary database expressions, metric formulas, and numeric evidence
+out of model-generated outputs.

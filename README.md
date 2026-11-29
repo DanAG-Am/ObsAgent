@@ -1,205 +1,234 @@
 # ObsAgent
 
-ObsAgent is a local portfolio analytics app with a Streamlit frontend, a
-ChromaDB data store, and an Ollama-backed multi-agent system. The app combines
-natural-language analysis with deterministic KPI calculations over precomputed
-aggregates.
+ObsAgent is a Spanish-language Streamlit application for portfolio analysis.
+It combines local ChromaDB data, deterministic Python calculations, and
+Ollama-backed agents for evidence gathering, explanations, conversation, and
+document generation.
 
-## What the app does
+## Main features
 
-- **Ask ObsAgent:** submit questions in Spanish. The Orchestrator routes the
-  request, the Researcher selects validated analysis tools when evidence is
-  needed, and the Builder writes a response. The app displays
-  a chart when results contain a useful grouped series or comparison. When
-  explicitly requested, the agent chooses and creates a PDF report, PPTX
-  presentation, XLSX workbook, or CSV data file; no export controls appear
-  before the agent requests an artifact. XLSX can include source rows and
-  supported charts. Users can attach up to three CSV, XLSX, PDF, or TXT files
-  (10 MB each); extracted text is sent to Ollama only after per-file consent.
-  Combined attachment context is limited to 6,000 characters; PDFs are limited
-  to 20 text-extractable pages, and image-only PDFs are not OCR-processed.
-- **Portfolio dashboard:** view a selected KPI and rank cosechas using the
-  local aggregate collection. These dashboard queries use deterministic Python
-  calculations; they do not call Ollama. Filters show the available cosechas
-  and MOB values (including MOB 0). The first load reads the aggregates; the
-  resulting cohort summaries are cached for five minutes. Two charts show the
-  selected metric and account observations by MOB and cosecha, across all MOBs
-  of the selected cosecha; the MOB filter only affects the KPI cards. Account
-  observations summed across MOBs are not necessarily unique accounts.
-  Product, channel and strategy filters are always visible, default to all
-  segments, and apply to all panel results when selected.
-  The comparator shows selected vintages at a common MOB and their curves. A
-  user-defined minimum warns about small populations only at a selected MOB;
-  internal MOB gaps are identified from observed data.
-  Optional exploratory delinquency alerts compare products, channels or
-  strategies within one selected vintage and MOB using all eligible segments
-  and a user-defined minimum account count. They show the numerator, relevant
-  denominator, IQR fences, exclusions and data-quality limitations. At least
-  four segments and a nonzero IQR are required. These are not fraud alerts or
-  regulatory thresholds.
-  The local Excel download contains editable charts of both evolution series
-  and the top-ten ranking, plus their data and selected KPI. Their different
-  filter scopes are noted in the workbook; the interactive comparison is not
-  included.
-  Ask questions directly below the KPI cards: the selected KPI, filters,
-  comparison, ranking and visible quality summaries are sent to the configured
-  Ollama endpoint. Evolution points are queried
-  through tools when needed. The panel conversation is separate from the chat.
-- **C4.5 fraud detection:** upload a CSV with the model's numeric features;
-  an optional `Class` column is ignored. All rows are classified in batches
-  when the analysis button is pressed. Up to 20 transactions classified as
-  fraudulent are shown with explanations, ordered by descending model score;
-  ties follow input order. A downloadable CSV contains the classification and score for every
-  transaction, numbered in input order starting at 1. There is no row-count
-  limit, but Streamlit's configured upload-size limit still applies (200 MB by
-  default). The first analysis trains the model using `database/creditcard.csv`;
-  the model is reused until the server restarts. For more than 20 rows, no
-  automatic Ollama interpretation is requested; the separate chat sends the
-  aggregate counts, selected transaction numbers, scores, amounts, decision-path
-  feature frequencies and question to the configured Ollama endpoint, which
-  may be remote. Scores are not necessarily calibrated probabilities, and
-  feature frequencies do not establish causes. These model signals do not
-  confirm fraud or replace review.
-- **Local CSV screening:** `validar_csv_local` checks the repository's source
-  CSV for structural errors, selected reconciliation rules, exact duplicate
-  rows and internal MOB gaps. It does not check business-key duplicates,
-  expected coverage, category catalogs, population thresholds, or whether the
-  CSV matches the database aggregates. CSV validation is manual and can be slow.
-- **Capabilities and evidence:** the model may consult the repository's skill
-  guides using `consultar_skill`; reading a guide does not execute its
-  procedure. KPI calculations and supported filters are handled by validated
-  Python functions. Selected guide content is sent to the configured Ollama
-  endpoint, which may not be local.
-- **Variable dictionary:** the agent receives short definitions for key
-  portfolio fields and can request a full definition with
-  `consultar_diccionario`. The definitions describe the source; they do not
-  verify the current records or calculated results. Dictionary text is sent to
-  the configured Ollama endpoint, which may be remote.
-- **Validated analysis:** the model can call only the analytics tools exposed
-  by the Researcher. KPI calculations and supported filters are handled by
-  `ChromaDB/precomputed_queries.py`, not invented by the model. Scalar vintage
-  and MOB filters also accept digit-only strings, converted to integers for the
-  query.
+### Inicio
+
+The home view provides direct entry points to the agent chat, portfolio
+dashboard, fraud detector, and capability guide.
+
+### Conversar con ObsAgent
+
+The chat uses a multi-agent workflow:
+
+1. The Orchestrator decides whether the request needs evidence.
+2. The Researcher can call validated tools to inspect the portfolio, CSV files,
+   the variable dictionary, and repository skill guides.
+3. The Builder writes the Spanish response and can request a PDF, Excel workbook,
+   PowerPoint presentation, or CSV.
+
+The interface can also build charts from supported tool results. Users may
+attach up to three CSV, XLSX, PDF, or TXT files, with a 10 MB limit per file.
+Extracted text is limited to 6,000 characters and PDF extraction is limited to
+20 text-extractable pages. Image-only PDFs are not processed with OCR.
+
+Attachments are not sent to Ollama until the user authorizes each file. The
+configured Ollama endpoint may be remote.
+
+### Panel de cartera
+
+The dashboard reads the local aggregate collection and performs deterministic
+calculations in Python. It does not require Ollama for KPI or ranking queries.
+
+The panel includes:
+
+- Portfolio KPIs and account observations.
+- Cohort/evolution charts across MOB values.
+- Vintage-to-vintage comparison at a common MOB.
+- Ranking of products, channels, or strategies.
+- Product, channel, and strategy filters that apply across the panel.
+- Observed MOB-gap warnings and an optional minimum-population check.
+- Exploratory delinquency alerts using IQR fences.
+- A separate dashboard chat that receives the selected KPI, filters, ranking,
+  comparison, and visible quality summaries.
+- A local Excel download containing selected data and editable charts.
+
+The first dashboard snapshot and cohort summaries are cached for five minutes.
+Delinquency alerts are exploratory; they are not fraud alerts or regulatory
+thresholds.
+
+### Detección de fraude
+
+The fraud tab uploads a CSV and classifies every row in batches using the
+project's C4.5 classifier. The CSV must contain all numeric model fields.
+An optional `Class` column is ignored.
+
+The first analysis trains or loads the model from
+`database/creditcard.csv`. Results are reused until the server restarts. The
+download contains every classification and model score in input order.
+
+The interface shows up to 20 transactions classified as fraudulent, ordered
+by score and then input position. For larger files, the separate chat receives
+aggregate counts, selected transaction numbers, scores, amounts, and
+decision-path feature frequencies. Scores are not calibrated probabilities,
+and feature frequencies do not establish causes. These results do not confirm
+fraud or replace human review.
+
+### Cómo funciona
+
+The capabilities tab lists registered tools and explains agent roles,
+dictionary use, repository guides, and current limitations.
+
+Repository skill guides are read-only context. Reading a guide does not execute
+its procedure. The variable dictionary describes source fields but does not
+verify the current records or calculated results.
+
+## Data collections
+
+The application requires two ChromaDB collections:
+
+- `base_cards_sintetica`: source records ingested from the portfolio CSV.
+- `base_cards_sintetica_aggregates`: materialized records used by deterministic
+  KPI and ranking queries.
+
+The default store is `ChromaDB/chroma_data`. Set `OBSAGENT_CHROMA_PATH` or
+enter another directory in the sidebar to use a different local store.
+
+Provide the source CSV at:
+
+```text
+database/base_cards_sintetica.csv
+```
+
+Place the variable dictionary at:
+
+```text
+database/Base Cards para TEC - Diccionario de Variables.csv
+```
+
+CSV files are ignored by Git. If the dictionary is missing or invalid, the
+chat remains available and displays a warning.
 
 ## Quick setup
 
-1. Follow [set_up.md](./set_up.md) for the full setup and run instructions.
-2. Provide `database/base_cards_sintetica.csv`, install the dependencies, and
-   create the source and aggregate ChromaDB collections.
-3. Configure and start Ollama with a model that supports tool calling.
-4. From the project root, activate the environment and run:
-
-   ```bash
-   source ChromaDB/.venv/bin/activate
-   streamlit run streamlit_app.py
-   ```
-
-The app's default ChromaDB directory is `ChromaDB/chroma_data`. To use another
-directory, set `OBSAGENT_CHROMA_PATH` or change the directory in the sidebar.
-Place the variable dictionary at
-`database/Base Cards para TEC - Diccionario de Variables.csv` on each machine.
-CSV files are ignored by Git, so deploy it separately through an authorized
-channel. If it is missing or invalid, chat remains available but displays a
-warning and the dictionary tool reports the error.
-
-Questions are passed directly to the agents without a translation stage.
-Conversations and uploaded-file context live only in the active Streamlit
-session. The app does not persist chats or uploads to its database or to
-application-managed files. The user can clear the conversation, which also
-clears its attachments, pending clarifications, and generated artifacts; state
-is otherwise lost when the session ends or the server restarts. Follow-up turns
-retain their user/assistant roles and are bounded by context limits. When the
-source or panel filters change, the new context is isolated; older context is
-not sent and the interface indicates when context has been omitted. The
-request is capped at 12,000 characters, including up to 3,000 characters of
-history. Before
-authorizing an attachment, verify the configured Ollama endpoint because it
-may be remote.
-
-## Tests
-
-From the project root, run the tests using the existing environment:
+1. Use Python 3.12 when possible.
+2. Follow [set_up.md](./set_up.md) to create the environment, configure
+   Ollama, ingest the CSV, and build the aggregate collection.
+3. From the project root, start the app:
 
 ```bash
-ChromaDB/.venv/bin/python -m tests.test_agent_manager &&
-ChromaDB/.venv/bin/python -m tests.test_conversation_context &&
-ChromaDB/.venv/bin/python -m tests.test_csv_validation &&
-ChromaDB/.venv/bin/python -m tests.test_csv_report &&
-ChromaDB/.venv/bin/python -m tests.test_file_context &&
-ChromaDB/.venv/bin/python -m tests.test_pdf_report &&
-ChromaDB/.venv/bin/python -m tests.test_excel_report &&
-ChromaDB/.venv/bin/python -m tests.test_powerpoint_report &&
-ChromaDB/.venv/bin/python -m tests.test_local_validation &&
-ChromaDB/.venv/bin/python -m tests.test_precomputed_queries &&
-ChromaDB/.venv/bin/python -m tests.test_response_charts &&
-ChromaDB/.venv/bin/python -m tests.test_streamlit_app
+source ChromaDB/.venv/bin/activate
+streamlit run streamlit_app.py
 ```
 
-The agent and Streamlit tests use mocks and do not call Ollama.
+On Windows PowerShell:
 
-## Frontend appearance
+```powershell
+.\ChromaDB\.venv\Scripts\Activate.ps1
+streamlit run streamlit_app.py
+```
 
-The Streamlit interface and agent responses are in Spanish. Its header combines
-the ObsAgent palette from `visual-identity/VISUAL_IDENTITY.md` with Banamex
-brand accents; the full hero appears on the home view while the sidebar keeps
-the identity visible throughout the app. The blue and red theme, typography,
-and chart palette are configured in `.streamlit/config.toml` without external
-font downloads.
+Open the local URL printed by Streamlit.
 
 ## Agent responsibilities
 
-| Agent | Responsibility | Main code |
+| Agent | Responsibility | Implementation |
 |---|---|---|
-| Orchestrator | Uses its own Ollama model to route requests and skip research when evidence is unnecessary. | `OrchestratorAgent` in `multi_agent_framework/agent_manager.py` |
-| Researcher | Selects analytical tools, gathers evidence, and summarizes results in Spanish without inventing numbers. | `ResearcherAgent` in `multi_agent_framework/agent_manager.py` |
-| Fraud | Keeps C4.5 as the classifier and uses its assigned Ollama model to explain predictions. | `FraudDetectionAgent` in `multi_agent_framework/agent_manager.py` |
-| Builder | Writes the final Spanish response from the question and research evidence. | `BuilderAgent` in `multi_agent_framework/agent_manager.py` |
+| Orchestrator | Decides whether a request needs research. | `OrchestratorAgent` |
+| Researcher | Selects validated tools and gathers evidence. | `ResearcherAgent` |
+| Fraud detector | Applies C4.5 and creates the fraud explanation. | `FraudDetectionAgent` |
+| Builder | Writes the final Spanish response and artifact decision. | `BuilderAgent` |
 
-The app sends each request to the Orchestrator, then to the Researcher when
-evidence is needed, and finally to the Builder. Fraud analysis uses both C4.5
-and its explanation model. The extra routing call can add latency to research
-requests; model-specific settings are documented in `set_up.md`. The Streamlit
-chat keeps role-associated turns in the current session and sends recent context
-with each request, subject to the model context budget. It does not merge
-history from a different ChromaDB path, panel state, or authorized attachment
-set.
+The main implementation is in
+[`multi_agent_framework/agent_manager.py`](./multi_agent_framework/agent_manager.py).
 
-## Changing agent behavior or follow-up questions
+The Researcher provides these tools:
 
-To make the Researcher ask for clarification instead of guessing when a query
-is ambiguous, edit its system prompt in `ResearcherAgent.execute`. For example,
-add a rule to ask one concise question when a required vintage, MOB, metric, or
-comparison is unclear, and not to call a tool until the user answers. If using
-the Builder, update its prompt to preserve that clarification as a
-question rather than presenting it as a final analysis.
+- `portfolio_kpis`
+- `cohort_curve`
+- `kpis_by_dimension`
+- `vintage_comparison`
+- `segment_ranking`
+- `anomaly_candidates`
+- `detectar_fraude`
+- `validar_csv_local`
+- `consultar_diccionario`
+- `consultar_skill`
 
-The Streamlit chat carries recent user/assistant turns into the next request,
-so the user can answer a follow-up without resending the full history. It
-explicitly reports when older context is omitted because of a source change or
-the context limit. History and attachment content are session-only and are not
-persisted as a database conversation.
+Python validates arguments and calculates results. The model cannot create SQL,
+arbitrary ChromaDB filters, or numeric results. The tool loop is limited by
+`MAX_ITERATIONS`, currently `8`.
 
-## Adding or changing analytical capabilities
+## Session and privacy behavior
 
-The Researcher's callable tools are defined together in
-`ResearcherAgent._build_tools`:
+Chats, attachments, pending clarifications, and generated files are retained
+only in the active Streamlit session. They are removed when the conversation is
+cleared or expire when the session ends or the server restarts.
 
-1. Implement or update deterministic calculations and input validation in
+When the data source or panel context changes, follow-up context is isolated.
+Recent role-associated turns are bounded to 3,000 history characters within a
+12,000-character request.
+
+The app does not provide login or per-user authorization. ChromaDB has no
+application-level encryption or data access control. Ollama communication uses
+HTTP and does not add endpoint authentication. Keep it local or on a trusted,
+access-restricted network, and verify the endpoint before sending sensitive
+attachments or portfolio context.
+
+## Tests
+
+Run the project tests with pytest from the repository root:
+
+```bash
+ChromaDB/.venv/bin/python -m pytest tests
+ChromaDB/.venv/bin/python -m pytest fraud_detection/tests
+```
+
+On Windows PowerShell:
+
+```powershell
+& ".\ChromaDB\.venv\Scripts\python.exe" -m pytest tests
+& ".\ChromaDB\.venv\Scripts\python.exe" -m pytest fraud_detection/tests
+```
+
+The application tests use mocks and do not call Ollama.
+
+## Frontend appearance
+
+The interface and agent responses are in Spanish. The Streamlit theme uses the
+ObsAgent palette and Banamex brand accents. Theme configuration is in
+[`.streamlit/config.toml`](./.streamlit/config.toml). Brand and typography
+guidelines are in
+[visual-identity/VISUAL_IDENTITY.md](./visual-identity/VISUAL_IDENTITY.md).
+
+## Changing the implementation
+
+### Agent behavior
+
+Edit the agent classes and prompts in
+`multi_agent_framework/agent_manager.py`.
+
+To make the Researcher clarify missing input:
+
+1. Identify required fields in the system prompt.
+2. Ask one concise question for missing information.
+3. Do not call an analytical tool until the user answers.
+4. Update the Builder prompt to preserve the clarification.
+
+### Analytical tools
+
+To add a data capability:
+
+1. Implement deterministic calculations and validation in
    `ChromaDB/precomputed_queries.py`.
-2. Import the function in `multi_agent_framework/agent_manager.py`.
-3. Add an `AgentTool` with a JSON parameter schema and a callable handler in
-   `_build_tools`.
-4. Describe when the Researcher should use it in the system prompt.
-5. If users also need the capability outside chat, add a method to
-   `multi_agent_framework/query_service.py`. If it needs dashboard controls,
-   wire those controls into `streamlit_app.py` as well.
+2. Add an `AgentTool` with a JSON argument schema and Python handler in
+   `ResearcherAgent._build_tools`.
+3. Describe the tool in the Researcher prompt.
+4. Add it to `QueryService` or `streamlit_app.py` if it also needs direct API or
+   dashboard access.
 
-Keep metric and filter validation in Python. Do not let the model create SQL,
-arbitrary ChromaDB filters, or numeric results. `MAX_ITERATIONS` limits the
-Researcher's tool-call rounds; it is not a limit on how many questions a user
-can ask.
+Do not expose unrestricted SQL or ChromaDB access to the language model.
 
-For complete installation, data preparation, configuration, and troubleshooting
-steps, see [set_up.md](./set_up.md). See
-[README_Arquitecture.md](./README_Arquitecture.md) for the workflow and
-implementation details.
+## Documentation
+
+- [set_up.md](./set_up.md): installation, Ollama configuration, ingestion,
+  startup, customization, and troubleshooting.
+- [README_Arquitecture.md](./README_Arquitecture.md): application flow and
+  implementation responsibilities.
+- [ChromaDB/README.md](./ChromaDB/README.md): ChromaDB verification, backup,
+  restore, and aggregate rebuilding.

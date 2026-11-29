@@ -4,6 +4,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
 from multi_agent_framework.agent_manager import (
     Agent,
     AgentRole,
@@ -287,6 +289,16 @@ def test_builder_discards_invalid_optional_chart_spec_without_losing_the_answer(
         "chart_spec": None,
     }
     assert generate.call_args.kwargs["formato"] == "json"
+
+
+def test_builder_rejects_removed_csv_export():
+    content = (
+        '{"answer":"Resultado.","needs_clarification":false,'
+        '"artifact_type":"csv","chart_spec":null}'
+    )
+    with patch("multi_agent_framework.agent_manager.chat", return_value={"content": content}):
+        with pytest.raises(ValueError, match="CSV del chat ya no está disponible"):
+            asyncio.run(BuilderAgent().execute_with_decision("Exporta los resultados"))
 
 
 def test_builder_prompt_keeps_context_notices_and_export_generation_with_the_app():

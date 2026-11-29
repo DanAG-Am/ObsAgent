@@ -164,7 +164,35 @@ def test_selecting_a_predefined_question_sends_it_to_the_agent():
         assert not app.pills
 
 
-def test_agent_generates_only_requested_pdf_and_csv_and_keeps_follow_up_history():
+def test_clearing_conversation_keeps_chat_available_without_replaying_suggestions():
+    result = {
+        "final_answer": "Respuesta de prueba.",
+        "research_findings": {"tool_results": []},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result) as query,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.pills[0].select(app.pills[0].options[0]).run()
+        app.button(key="clear_conversation").click().run()
+
+        assert not app.exception
+        assert app.session_state["obsagent_tabs"] == "Conversar con ObsAgent"
+        assert app.session_state["obsagent_messages"] == []
+        assert len(app.chat_input) == 1
+        assert len(app.pills) == 1
+        assert query.await_count == 1
+
+        app.chat_input[0].set_value("Nueva consulta").run()
+        assert _request_payload(query.await_args)["historial_previo"] == []
+        assert app.session_state["obsagent_messages"][0]["content"] == "Nueva consulta"
+
+
+def test_agent_generates_only_requested_pdf_and_excel_and_keeps_follow_up_history():
     results = [
         {
             "final_answer": "El reporte resume los resultados disponibles.",
@@ -203,7 +231,7 @@ def test_agent_generates_only_requested_pdf_and_csv_and_keeps_follow_up_history(
         assert first_download["mime"] == "application/pdf"
         assert first_download["data"].startswith(b"%PDF-")
 
-        app.chat_input[0].set_value("Ahora prepara un CSV").run()
+        app.chat_input[0].set_value("Ahora prepara un Excel").run()
         assert not app.exception
         payload = _request_payload(query.await_args_list[-1])
         assert payload["historial_previo"] == [
@@ -211,10 +239,201 @@ def test_agent_generates_only_requested_pdf_and_csv_and_keeps_follow_up_history(
             {"role": "assistant", "content": "El reporte resume los resultados disponibles."},
         ]
         downloads = [call.kwargs for call in download.call_args_list]
-        assert {item["mime"] for item in downloads} == {"application/pdf", "text/csv"}
-        csv_download = next(item for item in downloads if item["mime"] == "text/csv")
-        assert csv_download["data"].startswith(b"\xef\xbb\xbf")
-        assert b"product,metrics.delinquency_rate_amount" in csv_download["data"]
+        xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        assert {item["mime"] for item in downloads} == {"application/pdf", xlsx_mime}
+        excel = next(item for item in downloads if item["mime"] == xlsx_mime)
+        workbook = load_workbook(BytesIO(excel["data"]))
+        assert workbook["Datos"]["A2"].value == "A"
+        assert workbook.active.title == "Hallazgos"
+        workbook.close()
+
+
+def test_excel_follow_up_reuses_previous_chart_and_insights_but_csv_is_not_generated():
+    results = [
+        {
+            "final_answer": "### Hallazgos\nLa morosidad subió a 1.97% en MOB 2.",
+            "needs_clarification": False,
+            "research_findings": {"tool_results": [{
+                "tool": "cohort_curve",
+                "arguments": {"filters": {"vintage": 202401}},
+                "result": [
+                    {"vintage": 202401, "mob": 0, "metrics": {"delinquency_rate_amount": 0.0}},
+                    {"vintage": 202401, "mob": 2, "metrics": {"delinquency_rate_amount": 0.0197}},
+                ],
+            }, {"tool": "portfolio_kpis", "arguments": {}, "result": {"error": "Sin datos"}}]},
+        },
+        {
+            "final_answer": "El archivo contiene los resultados.",
+            "artifact_type": "xlsx",
+            "needs_clarification": False,
+            "research_findings": {"tool_results": []},
+        },
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, side_effect=results),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Compara la morosidad de 202401 por MOB").run()
+        app.chat_input[0].set_value("Generar un CSV y un Excel con estos datos").run()
+        assert not app.exception
+        assert len(download.call_args_list) == 1
+        artifact = download.call_args.kwargs
+        assert artifact["mime"].endswith("spreadsheetml.sheet")
+        workbook = load_workbook(BytesIO(artifact["data"]))
+        assert len(workbook["Hallazgos"]._charts) == 1
+        assert "La morosidad subió a 1.97% en MOB 2." in [
+            cell.value for row in workbook["Hallazgos"] for cell in row
+        ]
+        assert workbook["Datos"]["A2"].value == 202401
+        assert any(
+            isinstance(cell.value, str) and "No se pudieron obtener todos" in cell.value
+            for row in workbook["Hallazgos"] for cell in row
+        )
+        workbook.close()
+
+
+def test_excel_does_not_invent_data_or_reuse_previous_chart_for_new_filters():
+    results = [
+        {"final_answer": "Resultado.", "research_findings": {"tool_results": [{
+            "tool": "segment_ranking", "arguments": {},
+            "result": [{"product": "A", "metrics": {"delinquency_rate_amount": 0.1}}],
+        }]}},
+        {"final_answer": "No hay datos.", "artifact_type": "xlsx",
+         "research_findings": {"tool_results": []}},
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, side_effect=results),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Morosidad por producto").run()
+        app.chat_input[0].set_value("Genera Excel con estos datos solo para producto B").run()
+        assert not download.call_args_list
+        assert any("No hay datos tabulares disponibles" in item.value for item in app.error)
+
+
+def test_csv_only_request_is_not_exported():
+    result = {
+        "final_answer": "Puedo preparar los datos.",
+        "artifact_type": "xlsx",
+        "research_findings": {"tool_results": [{
+            "tool": "segment_ranking", "arguments": {},
+            "result": [{"product": "A", "metrics": {"delinquency_rate_amount": 0.1}}],
+        }]},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "streamlit_app.py")).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Genera un CSV con los resultados").run()
+        assert not download.call_args_list
+        assert any("exportación CSV ya no está disponible" in item.value for item in app.markdown)
+
+
+def test_excel_builds_chart_for_unambiguous_uploaded_table():
+    file_bytes = b"segmento,ventas\nA,20\nB,10\n"
+    digest = hashlib.sha256(file_bytes).hexdigest()
+    result = {
+        "final_answer": "### Hallazgos\nEl segmento A vende el doble que B.",
+        "artifact_type": "xlsx", "chart_spec": None,
+        "research_findings": {"tool_results": []},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "streamlit_app.py")).run()
+        app.button(key="home_chat").click().run()
+        app.file_uploader(key="chat_files_0").upload("ventas.csv", file_bytes, "text/csv").run()
+        app.checkbox(key=f"file_consent_0_{digest}").check().run()
+        app.chat_input[0].set_value("Prepara un Excel con los datos").run()
+        assert not app.exception
+        workbook = load_workbook(BytesIO(download.call_args.kwargs["data"]))
+        assert len(workbook.active._charts) == 1
+        assert workbook["Gráfica"]["B2"].value == 20
+        workbook.close()
+
+
+def test_excel_marks_ambiguous_uploaded_chart_as_unavailable():
+    file_bytes = b"segmento,ventas,costo\nA,20,5\nB,10,6\n"
+    digest = hashlib.sha256(file_bytes).hexdigest()
+    result = {
+        "final_answer": "### Hallazgos\nEl segmento A vende más.",
+        "artifact_type": "xlsx", "chart_spec": None,
+        "research_findings": {"tool_results": []},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "streamlit_app.py")).run()
+        app.button(key="home_chat").click().run()
+        app.file_uploader(key="chat_files_0").upload("ventas.csv", file_bytes, "text/csv").run()
+        app.checkbox(key=f"file_consent_0_{digest}").check().run()
+        app.chat_input[0].set_value("Prepara un Excel con los datos").run()
+        workbook = load_workbook(BytesIO(download.call_args.kwargs["data"]))
+        assert not workbook.active._charts
+        assert any(
+            isinstance(cell.value, str) and "indica las columnas" in cell.value
+            for row in workbook.active for cell in row
+        )
+        workbook.close()
+
+
+def test_pdf_download_includes_chart_and_response_warnings():
+    result = {
+        "final_answer": (
+            "### Hallazgos\nLa morosidad subió de **0%** a **1.97%**.\n"
+            "### Acciones sugeridas\n- Revisar la cosecha 202401 en MOB 2."
+        ),
+        "artifact_type": "pdf",
+        "needs_clarification": False,
+        "research_findings": {
+            "tool_results": [{
+                "tool": "cohort_curve",
+                "arguments": {"filters": {"vintage": 202401}},
+                "result": [
+                    {"vintage": 202401, "mob": 0, "metrics": {"delinquency_rate_amount": 0.0}},
+                    {"vintage": 202401, "mob": 2, "metrics": {"delinquency_rate_amount": 0.0197}},
+                ],
+            }, {"tool": "portfolio_kpis", "arguments": {}, "result": {"error": "Sin datos"}}],
+        },
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(st, "download_button", wraps=st.download_button) as download,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Prepara un reporte PDF de morosidad").run()
+        assert not app.exception
+        pdf = download.call_args.kwargs["data"]
+        text = "\n".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages)
+        assert "Datos de la gráfica" in text
+        assert "(%)" in text
+        assert "1.97" in text
+        assert "Revisar la cosecha 202401 en MOB 2" in text
+        assert "No se pudieron obtener todos los resultados" in text
 
 
 def test_agent_keeps_clarification_context_before_creating_a_requested_report():
@@ -379,8 +598,8 @@ def test_uploaded_file_is_sent_only_after_explicit_consent_and_cleared_with_chat
         app.button(key="clear_conversation").click().run()
         assert app.session_state["obsagent_messages"] == []
         assert app.session_state["obsagent_messages_pending_requests"] == {}
-        app.run()
         assert app.file_uploader(key="chat_files_1").value == []
+        assert len(app.chat_input) == 1
         assert not any(key.startswith("file_consent_") for key in app.session_state)
 
 
@@ -802,7 +1021,10 @@ def test_comparison_chart_and_spanish_response_are_shown_and_survive_rerun():
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
         app.button(key="home_chat").click().run()
-        app.chat_input[0].set_value("Compara morosidad de dos cosechas y genera una gráfica").run()
+        app.chat_input[0].set_value(
+            "Utiliza una gráfica de barras que compare la tasa de morosidad por monto "
+            "entre las cosechas 202401 y 202402 en el MOB 6."
+        ).run()
         assert not app.exception
         shown = app.session_state["obsagent_messages"][-1]["content"]
         assert "(referencia)" in shown and "(comparación)" in shown
@@ -814,10 +1036,120 @@ def test_comparison_chart_and_spanish_response_are_shown_and_survive_rerun():
             {"Cosecha": "202401", "Tasa de morosidad (monto)": 9.58},
             {"Cosecha": "202402", "Tasa de morosidad (monto)": 9.41},
         ]
+        assert "MOB 6" in app.session_state["obsagent_messages"][-1]["chart"]["alt"]
+        assert any("porcentaje" in caption.value for caption in app.caption)
         app.run()
         assert not app.exception
         assert bar_chart.call_count == 2
         assert any("Gráfica generada" in caption.value for caption in app.caption)
+
+
+def test_chart_follow_up_reuses_previous_comparison_without_inventing_values():
+    results = [
+        {
+            "final_answer": "La tasa fue 9.58% y 9.41%.",
+            "research_findings": {"tool_results": [{
+                "tool": "vintage_comparison",
+                "arguments": {"baseline_vintage": 202401, "comparison_vintage": 202402, "mob": 6},
+                "result": {
+                    "baseline_vintage": 202401, "comparison_vintage": 202402, "mob": 6,
+                    "baseline": {"metrics": {"delinquency_rate_amount": 0.0958}},
+                    "comparison": {"metrics": {"delinquency_rate_amount": 0.0941}},
+                    "metric_delta": {"delinquency_rate_amount": -0.0017},
+                },
+            }]},
+        },
+        {
+            "final_answer": "Las tasas comparadas son 9.58% y 8.88%.",
+            "research_findings": {"tool_results": []},
+        },
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, side_effect=results),
+        patch.object(st, "bar_chart", wraps=st.bar_chart) as bar_chart,
+    ):
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "streamlit_app.py")).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value(
+            "Compara la morosidad por monto de cosechas 202401 y 202402 en MOB 6"
+        ).run()
+        app.chat_input[0].set_value("Haz una gráfica de barras con esos resultados").run()
+        message = app.session_state["obsagent_messages"][-1]
+        assert message["chart"]["data"] == [
+            {"Cosecha": "202401", "Tasa de morosidad (monto)": 9.58},
+            {"Cosecha": "202402", "Tasa de morosidad (monto)": 9.41},
+        ]
+        assert not any("No pude crear la gráfica" in item.value for item in app.markdown)
+        assert bar_chart.call_args.args[0] == message["chart"]["data"]
+        assert any("consulta anterior" in caption.value for caption in app.caption)
+        assert any("8.88%" in warning.value for warning in app.warning)
+
+
+def test_chart_follow_up_does_not_reuse_evidence_for_a_new_filter():
+    results = [
+        {
+            "final_answer": "La tasa fue 9.58% y 9.41%.",
+            "research_findings": {"tool_results": [{
+                "tool": "vintage_comparison",
+                "arguments": {"baseline_vintage": 202401, "comparison_vintage": 202402, "mob": 6},
+                "result": {
+                    "baseline_vintage": 202401, "comparison_vintage": 202402, "mob": 6,
+                    "baseline": {"metrics": {"delinquency_rate_amount": 0.0958}},
+                    "comparison": {"metrics": {"delinquency_rate_amount": 0.0941}},
+                    "metric_delta": {"delinquency_rate_amount": -0.0017},
+                },
+            }]},
+        },
+        {"final_answer": "No hay datos del segmento.", "research_findings": {"tool_results": []}},
+    ]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, side_effect=results),
+    ):
+        app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "streamlit_app.py")).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Compara morosidad de cosechas 202401 y 202402 en MOB 6").run()
+        app.chat_input[0].set_value("Haz una gráfica de barras solo para producto Oro").run()
+        message = app.session_state["obsagent_messages"][-1]
+        assert message["chart"] is None
+        assert any("Vuelve a solicitar el indicador" in item.value for item in app.markdown)
+        assert not any("columna usar" in item.value for item in app.markdown)
+
+
+def test_cohort_chart_and_validation_warnings_survive_rerun():
+    calls = [
+        {
+            "tool": "cohort_curve",
+            "arguments": {"filters": {"vintage": 202401, "mob": mob}},
+            "result": [{"vintage": 202401, "mob": mob, "metrics": {"delinquency_rate_amount": rate}}],
+        }
+        for mob, rate in ((0, 0), (1, 0.0062), (2, 0.0197))
+    ]
+    result = {
+        "final_answer": "MOB 0: 0%. MOB 1: 1.97%. MOB 2: 0.62%.",
+        "research_findings": {"tool_results": calls},
+    }
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Morosidad por monto de cosecha 202401 en MOB 0, 1 y 2").run()
+        assert not app.exception
+        message = app.session_state["obsagent_messages"][-1]
+        assert [row["MOB"] for row in message["chart"]["data"]] == [0, 1, 2]
+        assert any("MOB 1" in warning.value for warning in app.warning)
+        assert any("MOB 2" in warning.value for warning in app.warning)
+        app.run()
+        assert not app.exception
+        assert any("MOB 1" in warning.value for warning in app.warning)
+        assert any("MOB 2" in warning.value for warning in app.warning)
 
 
 def test_invalid_optional_chart_spec_does_not_block_pptx_with_available_data_chart():

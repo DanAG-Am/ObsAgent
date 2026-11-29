@@ -21,10 +21,10 @@ _FORMAT_PATTERNS = {
         r"\b(?:xlsx|excel|hoja de calculo|archivo con graficos|"
         r"archivo con graficas|spreadsheet)\b"
     ),
-    "csv": re.compile(r"\bcsv\b"),
     "pdf": re.compile(r"\bpdf\b"),
 }
 _REPORT = re.compile(r"\b(?:reporte(?:s)?|informe(?:s)?|report)\b")
+_CSV = re.compile(r"\bcsv\b")
 
 
 def _normalize(text: str) -> str:
@@ -44,16 +44,20 @@ def _has_positive_match(text: str, pattern: re.Pattern[str]) -> bool:
 
 
 def requested_artifact_type(request: str) -> str | None:
-    """Return a file type only when the request explicitly asks to create one."""
+    """Return a supported file type only when the user explicitly requests one."""
     if not isinstance(request, str):
         return None
     text = _normalize(request)
     if not _ACTION.search(text):
         return None
-
-    for artifact_type in ("pptx", "xlsx", "csv", "pdf"):
+    for artifact_type in ("pptx", "xlsx", "pdf"):
         if _has_positive_match(text, _FORMAT_PATTERNS[artifact_type]):
             return artifact_type
-    if _has_positive_match(text, _REPORT):
-        return "pdf"
-    return None
+    return "pdf" if _has_positive_match(text, _REPORT) and not _has_positive_match(text, _CSV) else None
+
+
+def requests_csv_export(request: str) -> bool:
+    if not isinstance(request, str):
+        return False
+    text = _normalize(request)
+    return bool(_ACTION.search(text) and _has_positive_match(text, _CSV))

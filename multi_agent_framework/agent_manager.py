@@ -622,7 +622,7 @@ class BuilderAgent(Agent):
 			"de los datos. No traduzcas identificadores internos de herramientas. "
                         "Devuelve únicamente un objeto JSON válido con estas "
                         "claves: answer (texto), needs_clarification (booleano), "
-                        "artifact_type (null, pdf, pptx, xlsx o csv) y chart_spec "
+                        "artifact_type (null, pdf, pptx o xlsx) y chart_spec "
                         "(null, salvo para gráficas basadas en archivos adjuntos). "
                         "Responde en "
                         "español a la pregunta actual usando el historial como "
@@ -657,10 +657,20 @@ class BuilderAgent(Agent):
                         "Elige un artefacto solo si el usuario lo solicita "
                         "explícitamente: PDF para un reporte, PPTX para una "
                         "presentación, XLSX para una hoja de cálculo o un archivo "
-                        "con gráficas, y CSV para datos tabulares planos. Para "
-                        "gráficas de resultados de investigación, deja chart_spec "
+                        "con gráficas. No generes archivos CSV; si se solicita solo "
+                        "CSV, explica que puede solicitar un Excel con los datos. "
+                        "Para un reporte PDF o Excel de cartera, organiza answer con los "
+                        "encabezados Markdown '### Hallazgos' y '### Acciones "
+                        "sugeridas'. Propón acciones concretas de análisis o "
+                        "seguimiento vinculadas a los hallazgos disponibles, sin "
+                        "inventar causas, umbrales ni resultados. Si la evidencia "
+                        "no permite proponerlas, indícalo expresamente. En "
+                        "contextos de detección de fraude no recomiendes acciones "
+                        "operativas ni presentes clasificaciones como fraude "
+                        "confirmado. Para gráficas de resultados de investigación, "
+                        "deja chart_spec "
                         "en null; la interfaz las construye desde la evidencia. Si pide "
-                        "un gráfico basado en un archivo adjunto, chart_spec debe "
+                        "un gráfico o un Excel basado en un archivo tabular adjunto, chart_spec debe "
                         "usar nombres de columnas presentes en ese archivo; kind "
                         "solo puede ser bar o line. Si pide una gráfica pero no "
                         "hay datos suficientes, pregunta qué datos o columnas usar "
@@ -704,9 +714,13 @@ class BuilderAgent(Agent):
             raise ValueError("El agente no devolvió una respuesta.")
         if artifact_type == "none":
             artifact_type = None
+        if artifact_type == "csv":
+            raise ValueError(
+                "La exportación CSV del chat ya no está disponible; solicita un Excel."
+            )
         if artifact_type is not None and (
             not isinstance(artifact_type, str)
-            or artifact_type not in {"pdf", "pptx", "xlsx", "csv"}
+            or artifact_type not in {"pdf", "pptx", "xlsx"}
         ):
             raise ValueError("El agente seleccionó un formato de archivo no compatible.")
         if not isinstance(needs_clarification, bool):
