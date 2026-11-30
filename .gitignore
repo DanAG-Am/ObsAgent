@@ -158,6 +158,7 @@ chroma_data/
 __pycache__/
 *.py[cod]
 *.pyc
+.pytest_cache/
 
 # Fraud detection
 data/raw/

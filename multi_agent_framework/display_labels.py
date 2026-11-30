@@ -1,4 +1,8 @@
-"""Spanish presentation labels; never modify analytical identifiers or values."""
+"""Spanish presentation labels for ObsAgent's multi-agent framework.
+
+These labels are used for presenting information in Spanish within the ObsAgent multi-agent system. and making sure 
+translations are as natural & accurate as possible.
+"""
 
 from __future__ import annotations
 

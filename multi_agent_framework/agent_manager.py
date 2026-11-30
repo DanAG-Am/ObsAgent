@@ -1,4 +1,8 @@
-"""Ollama-backed agents for deterministic ObsAgent portfolio analysis."""
+"""Ollama-backed agents for ObsAgent portfolio analysis.
+
+This module defines the roles, tools, contexts, and agents used in ObsAgent's
+multi-agent framework for portfolio analysis.
+"""
 
 from __future__ import annotations
 
