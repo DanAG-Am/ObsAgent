@@ -72,6 +72,48 @@ NON_PERCENTAGE_METRICS = {
     KPIType.ACQUISITION_COST_PER_ACCOUNT.value,
 }
 
+KPI_GUIDANCE = {
+    KPIType.DELINQUENCY_RATE.value: (
+        "Proporción del monto colocado con atrasos superiores a 30 días.",
+        "Un aumento puede indicar deterioro en la calidad de la cartera."
+    ),
+    KPIType.DELINQUENCY_RATE_ACCOUNTS.value: (
+        "Proporción de cuentas con atrasos superiores a 30 días.",
+        "Permite identificar si la morosidad afecta a más clientes."
+    ),
+    KPIType.GROSS_CHARGEOFF_RATE.value: (
+        "Monto de castigos brutos respecto al monto colocado.",
+        "Un aumento representa mayores pérdidas por castigos."
+    ),
+    KPIType.NET_CHARGEOFF_RATE.value: (
+        "Monto de castigos netos respecto al monto colocado.",
+        "Permite evaluar las pérdidas después de las recuperaciones."
+    ),
+    KPIType.RECOVERY_RATE.value: (
+        "Monto recuperado respecto al monto de castigos brutos.",
+        "Un aumento indica una mayor proporción de recuperación."
+    ),
+    KPIType.UTILIZATION_RATE.value: (
+        "Monto colocado respecto al total de líneas de crédito.",
+        "Ayuda a evaluar el aprovechamiento de la capacidad crediticia."
+    ),
+    KPIType.OPERATING_MARGIN.value: (
+        "Diferencia entre ingresos y gastos totales.",
+        "Un margen positivo indica que los ingresos superan los gastos."
+    ),
+    KPIType.OPERATING_MARGIN_RATE.value: (
+        "Margen operativo expresado como proporción de los ingresos.",
+        "Permite evaluar qué parte de los ingresos permanece como margen."
+    ),
+    KPIType.EFFICIENCY_RATIO.value: (
+        "Proporción de los ingresos destinada a cubrir gastos.",
+        "Un valor menor generalmente representa mayor eficiencia."
+    ),
+    KPIType.ACQUISITION_COST_PER_ACCOUNT.value: (
+        "Gasto de adquisición dividido entre el número de cuentas.",
+        "Permite evaluar cuánto cuesta adquirir cada cuenta."
+    ),
+}
 
 @st.cache_resource(show_spinner=False)
 def get_service(chroma_path: str) -> QueryService:
