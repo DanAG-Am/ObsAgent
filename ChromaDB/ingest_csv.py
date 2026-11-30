@@ -78,7 +78,8 @@ def row_document(row: dict[str, str]) -> str:
 
 def validate_csv(csv_path: Path) -> int:
     """
-    Validate CSV headers and numeric values before modifying ChromaDB.
+    Validate CSV headers and numeric values before modifying ChromaDB. 
+    We do this because we noticed some empty rows that were being dropped during ingestion.
 
     Returns:
         Number of valid data rows.

@@ -1,8 +1,9 @@
 """Deterministic analytical queries backed by precomputed ChromaDB aggregates.
 
 The language model supplies validated filters and metric names. It never
-supplies SQL or arbitrary ChromaDB expressions. Numeric calculations happen
-only in this module.
+supplies SQL or ChromaDB expressions. Numeric calculations happen
+only in this module. These set the foundation for model inference later on, 
+while also mitigating hallucinations
 """
 
 from __future__ import annotations

@@ -1,4 +1,9 @@
-"""ObsAgent's Ollama-backed multi-agent framework."""
+"""ObsAgent's Ollama-backed multi-agent framework.
+
+This module provides the core classes and functions for managing agents,
+orchestrating multi-agent workflows, and interacting with segmented collections
+and query services.
+"""
 
 from .agent_manager import (
     Agent,
