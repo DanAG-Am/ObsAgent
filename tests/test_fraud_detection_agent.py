@@ -3,17 +3,33 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
+from fraud_detection.cohort.predict import (
+    DEFAULT_MODEL_PATH,
+    explain_cohort_prediction,
+    load_cohort_model,
+    predict_cohorts,
+)
+from fraud_detection.cohort.preprocessing import (
+    CATEGORICAL_FEATURES,
+    FEATURES,
+    TARGET,
+)
 from fraud_detection.preprocessing import DATA_PATH
 from multi_agent_framework.fraud_detection import (
+    COHORT_MODEL_PATH,
     PROJECT_ROOT,
     TRAINING_DATA_PATH,
+    cohort_feature_names,
     detect_fraud_csv,
     detect_fraud_transactions,
     fraud_feature_names,
+    load_cohort_model as load_agent_cohort_model,
     load_fraud_classifier,
+    predict_cohort_delinquency,
 )
 from multi_agent_framework.query_service import QueryService
 from multi_agent_framework.agentlib.ollama import modelo_agente
@@ -63,6 +79,102 @@ def test_fraud_detection_rejects_incomplete_transaction_before_training():
     load_fraud_classifier.cache_clear()
     with pytest.raises(ValueError, match="faltan variables"):
         detect_fraud_transactions([incomplete])
+
+
+def test_cohort_prediction_loads_the_tuned_model_and_predicts_mob6_delinquency():
+    features = cohort_feature_names()
+    cohort = {feature: "example" for feature in features}
+    cohort["ACCOUNTS"] = 12
+    model = Mock()
+    model.classes_ = [0, 1]
+    model.predict.return_value = [1]
+    model.predict_proba.return_value = [[0.15, 0.85]]
+
+    load_agent_cohort_model.cache_clear()
+    try:
+        with patch(
+            "multi_agent_framework.fraud_detection.joblib.load",
+            return_value=model,
+        ) as load:
+            result = predict_cohort_delinquency([cohort])
+    finally:
+        load_agent_cohort_model.cache_clear()
+
+    load.assert_called_once_with(COHORT_MODEL_PATH)
+    model.predict.assert_called_once()
+    model.predict_proba.assert_called_once()
+    assert result["tipo"] == "prediccion_morosidad_cohortes"
+    assert result["objetivo"] == "delinquency_at_mob6"
+    assert result["resultados"] == [{
+        "cohorte": 1,
+        "predicted_delinquency_at_mob6": 1,
+        "probability_delinquency_at_mob6": 0.85,
+    }]
+
+
+def test_cohort_csv_predictor_uses_tuned_model_and_excludes_target():
+    rows = pd.DataFrame([
+        {
+            **{
+                feature: index + 1 if feature == "ACCOUNTS" else f"category-{index}"
+                for feature in FEATURES
+            },
+            TARGET: index,
+        }
+        for index in range(2)
+    ])
+    model = Mock()
+    model.classes_ = np.array([0, 1])
+    model.predict.return_value = np.array([0, 1])
+    model.predict_proba.return_value = np.array([[0.8, 0.2], [0.1, 0.9]])
+
+    load_cohort_model.cache_clear()
+    try:
+        with patch(
+            "fraud_detection.cohort.predict.joblib.load",
+            return_value=model,
+        ) as load:
+            results = predict_cohorts(BytesIO(rows.to_csv(index=False).encode()))
+    finally:
+        load_cohort_model.cache_clear()
+
+    load.assert_called_once_with(DEFAULT_MODEL_PATH)
+    model_input = model.predict.call_args.args[0]
+    assert model_input.columns.tolist() == FEATURES
+    assert TARGET not in model_input.columns
+    assert results["predicted_delinquency_at_mob6"].tolist() == [0, 1]
+    assert results["probability_delinquency_at_mob6"].tolist() == [0.2, 0.9]
+
+
+def test_cohort_decision_path_matches_tuned_tree_prediction():
+    model = load_cohort_model()
+    encoder = model.named_steps["preprocessor"].named_transformers_["categorical"]
+    cohort = {}
+    for feature, categories in zip(CATEGORICAL_FEATURES, encoder.categories_):
+        category = categories[0]
+        cohort[feature] = category.item() if hasattr(category, "item") else category
+    cohort["ACCOUNTS"] = 8
+
+    explanation = explain_cohort_prediction(cohort)
+    expected_prediction = int(model.predict(pd.DataFrame([cohort], columns=FEATURES))[0])
+
+    assert explanation["steps"]
+    assert explanation["predicted_delinquency_at_mob6"] == expected_prediction
+    assert explanation["leaf_node"] >= 0
+    assert all(
+        (step["branch"] == "izquierda")
+        == (step["value"] <= step["threshold"])
+        for step in explanation["steps"]
+    )
+
+
+def test_cohort_prediction_rejects_missing_features_before_loading_model():
+    with (
+        patch("multi_agent_framework.fraud_detection.load_cohort_model") as load,
+        pytest.raises(ValueError, match="faltan variables"),
+    ):
+        predict_cohort_delinquency([{"ACCOUNTS": 12}])
+    load.assert_not_called()
 
 
 def _batch_classifier():
@@ -179,56 +291,58 @@ def test_fraud_csv_rejects_bad_schema_and_empty_input(data, message):
     load.assert_not_called()
 
 
-def test_fraud_agent_executes_structured_json_request():
+def test_cohort_agent_executes_structured_json_request():
     from multi_agent_framework.agent_manager import FraudDetectionAgent
 
     agent = FraudDetectionAgent()
-    result = {"tipo": "deteccion_fraude_c45"}
+    result = {"tipo": "prediccion_morosidad_cohortes"}
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(agent, "detect_transactions", Mock(return_value=result))
+        monkeypatch.setattr(agent, "predict_cohorts", Mock(return_value=result))
         with patch(
             "multi_agent_framework.agent_manager.chat",
-            return_value={"content": '{"interpretation":"Son señales del clasificador."}'},
+            return_value={"content": '{"interpretation":"Predicción del modelo."}'},
         ) as model:
-            actual = asyncio.run(agent.execute('{"transactions": [{"Time": 1}]}'))
+            actual = asyncio.run(agent.execute('{"cohorts": [{"ACCOUNTS": 12}]}'))
     assert actual == {
         **result,
-        "interpretation": "Son señales del clasificador.",
+        "interpretation": "Predicción del modelo.",
     }
     assert model.call_args.kwargs["modelo"] == modelo_agente("fraud")
 
 
-def test_fraud_agent_preserves_c45_classification_when_interpretation_fails():
+def test_cohort_agent_preserves_prediction_when_interpretation_fails():
     from multi_agent_framework.agent_manager import FraudDetectionAgent
 
     agent = FraudDetectionAgent()
     result = {
-        "tipo": "deteccion_fraude_c45",
-        "aviso": "Las clasificaciones son señales.",
-        "resultados": [{"transaccion": 1, "risk_level": "Fraudulent"}],
+        "tipo": "prediccion_morosidad_cohortes",
+        "aviso": "Las predicciones son estimaciones.",
+        "resultados": [{"cohorte": 1, "predicted_delinquency_at_mob6": 1}],
     }
     with (
-        patch.object(agent, "detect_transactions", return_value=result),
+        patch.object(agent, "predict_cohorts", return_value=result),
         patch(
             "multi_agent_framework.agent_manager.chat",
-            side_effect=RuntimeError("fraud model unavailable"),
+            side_effect=RuntimeError("interpretation unavailable"),
         ),
     ):
-        actual = agent.analyze_transactions([{"Time": 1}])
+        actual = agent.analyze_cohorts([{"ACCOUNTS": 12}])
 
     assert actual == {
         **result,
-        "interpretation_error": "fraud model unavailable",
+        "interpretation_error": "interpretation unavailable",
     }
 
 
-def test_query_service_uses_registered_fraud_agent():
+def test_query_service_uses_registered_cohort_predictor():
     service = QueryService.__new__(QueryService)
     service._system = Mock()
-    result = {"tipo": "deteccion_fraude_c45"}
-    service._system.detect_fraud.return_value = result
+    result = {"tipo": "prediccion_morosidad_cohortes"}
+    service._system.predict_cohort_delinquency.return_value = result
 
-    actual = asyncio.run(service.detect_fraud([{"Time": 1}]))
+    actual = asyncio.run(service.predict_cohort_delinquency([{"ACCOUNTS": 12}]))
 
     assert actual == result
-    service._system.detect_fraud.assert_called_once_with([{"Time": 1}])
+    service._system.predict_cohort_delinquency.assert_called_once_with(
+        [{"ACCOUNTS": 12}]
+    )

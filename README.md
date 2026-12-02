@@ -52,22 +52,14 @@ The first dashboard snapshot and cohort summaries are cached for five minutes.
 Delinquency alerts are exploratory; they are not fraud alerts or regulatory
 thresholds.
 
-### Detección de fraude
+### Predicción de morosidad
 
-The fraud tab uploads a CSV and classifies every row in batches using the
-project's C4.5 classifier. The CSV must contain all numeric model fields.
-An optional `Class` column is ignored.
-
-The first analysis trains or loads the model from
-`database/creditcard.csv`. Results are reused until the server restarts. The
-download contains every classification and model score in input order.
-
-The interface shows up to 20 transactions classified as fraudulent, ordered
-by score and then input position. For larger files, the separate chat receives
-aggregate counts, selected transaction numbers, scores, amounts, and
-decision-path feature frequencies. Scores are not calibrated probabilities,
-and feature frequencies do not establish causes. These results do not confirm
-fraud or replace human review.
+The cohort tab uploads a CSV with the cohort decision-tree features and predicts
+`delinquency_at_mob6` using `models/cohort_decision_tree_tuned.joblib`. The
+target column is optional and is never used as an input feature. The download
+contains every input row and its predicted class and probability. The interface
+shows up to 20 cohorts ordered by predicted probability. These predictions are
+about delinquency, not fraud, and the scores are not necessarily calibrated.
 
 ### Cómo funciona
 
@@ -131,7 +123,7 @@ Open the local URL printed by Streamlit.
 |---|---|---|
 | Orchestrator | Decides whether a request needs research. | `OrchestratorAgent` |
 | Researcher | Selects validated tools and gathers evidence. | `ResearcherAgent` |
-| Fraud detector | Applies C4.5 and creates the fraud explanation. | `FraudDetectionAgent` |
+| Cohort predictor | Uses the tuned decision tree to predict delinquency at MOB 6. | `FraudDetectionAgent` |
 | Builder | Writes the final Spanish response and artifact decision. | `BuilderAgent` |
 
 The main implementation is in
@@ -145,7 +137,7 @@ The Researcher provides these tools:
 - `vintage_comparison`
 - `segment_ranking`
 - `anomaly_candidates`
-- `detectar_fraude`
+- `predecir_morosidad`
 - `validar_csv_local`
 - `consultar_diccionario`
 - `consultar_skill`

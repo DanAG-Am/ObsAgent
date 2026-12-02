@@ -30,9 +30,9 @@ from ChromaDB.precomputed_queries import (
 
 from .agentlib import chat, modelo_agente, normalizar_argumentos
 from .fraud_detection import (
-    MAX_FRAUD_TRANSACTIONS,
-    detect_fraud_transactions,
-    fraud_feature_names,
+    MAX_COHORTS_PER_CALL,
+    cohort_feature_names,
+    predict_cohort_delinquency,
 )
 from .skill_guides import SKILL_FILES, read_skill_guide
 from .local_validation import validate_local_csv
@@ -144,72 +144,76 @@ class OrchestratorAgent(Agent):
 
 
 class FraudDetectionAgent(Agent):
-    """Uses C4.5 to score transactions and Ollama to explain its predictions."""
+    """Uses the tuned cohort decision tree to predict delinquency."""
 
     def __init__(self, name: str = "FraudDetector"):
         super().__init__(name, AgentRole.FRAUD_DETECTOR)
-        feature_names = fraud_feature_names()
-        transaction_schema = {
+        feature_names = cohort_feature_names()
+        cohort_schema = {
             "type": "object",
             "properties": {
-                feature: {"type": "number"} for feature in feature_names
+                feature: (
+                    {"type": "number"}
+                    if feature == "ACCOUNTS"
+                    else {"type": ["string", "number"]}
+                )
+                for feature in feature_names
             },
             "required": feature_names,
             "additionalProperties": False,
         }
         self.tools = [
             AgentTool(
-                "detectar_fraude",
+                "predecir_morosidad",
                 (
-                    "Clasifica hasta 20 transacciones con el árbol C4.5 entrenado "
-                    "con database/creditcard.csv y explica sus predicciones. Requiere "
-                    "todos los campos numéricos del modelo; el resultado es una señal, "
-                    "no una confirmación."
+                    "Predice la morosidad a MOB 6 para hasta 20 cohortes usando el "
+                    "árbol de decisión ajustado. Requiere todos los campos del modelo; "
+                    "no clasifica fraude."
                 ),
                 {
                     "type": "object",
                     "properties": {
-                        "transactions": {
+                        "cohorts": {
                             "type": "array",
-                            "items": transaction_schema,
+                            "items": cohort_schema,
                             "minItems": 1,
-                            "maxItems": MAX_FRAUD_TRANSACTIONS,
+                            "maxItems": MAX_COHORTS_PER_CALL,
                         }
                     },
-                    "required": ["transactions"],
+                    "required": ["cohorts"],
                     "additionalProperties": False,
                 },
-                self.analyze_transactions,
+                self.analyze_cohorts,
             )
         ]
 
-    def detect_transactions(
-        self, transactions: list[dict[str, Any]]
+    def predict_cohorts(
+        self, cohorts: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        return detect_fraud_transactions(transactions)
+        return predict_cohort_delinquency(cohorts)
 
-    def analyze_transactions(
-        self, transactions: list[dict[str, Any]]
+    def analyze_cohorts(
+        self, cohorts: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        classification = self.detect_transactions(transactions)
+        prediction = self.predict_cohorts(cohorts)
         try:
             response = chat(
                 [
                     {
                         "role": "system",
                         "content": (
-                            "Explica brevemente las predicciones C4.5 incluidas en los "
-                            "datos. No cambies etiquetas, puntuaciones ni resultados; no "
-                            "infieras fraude ni recomiendes acciones operativas. Limítate "
-                            "a resumir los datos recibidos y recalca que son señales, no "
-                            "confirmaciones. Devuelve únicamente JSON con una clave "
-                            "interpretation de texto."
+                            "Explica brevemente las predicciones de morosidad a MOB 6 "
+                            "incluidas en los datos. No cambies etiquetas, puntuaciones "
+                            "ni resultados; no infieras causas ni recomiendes acciones "
+                            "operativas. Aclara que son predicciones del modelo, no "
+                            "detecciones de fraude. Devuelve únicamente JSON con una "
+                            "clave interpretation de texto."
                         ),
                     },
                     {
                         "role": "user",
                         "content": json.dumps(
-                            classification, ensure_ascii=False, default=str
+                            prediction, ensure_ascii=False, default=str
                         ),
                     },
                 ],
@@ -225,24 +229,24 @@ class FraudDetectionAgent(Agent):
                 else None
             )
             if not isinstance(text, str) or not text.strip():
-                raise ValueError("El agente de fraude no devolvió una explicación.")
+                raise ValueError("El predictor de cohortes no devolvió una explicación.")
         except (OSError, RuntimeError, TypeError, ValueError) as error:
             return {
-                **classification,
+                **prediction,
                 "interpretation_error": str(error),
             }
-        return {**classification, "interpretation": text.strip()}
+        return {**prediction, "interpretation": text.strip()}
 
     async def execute(self, request: str) -> dict[str, Any]:
-        """Classify a JSON request containing a `transactions` array."""
+        """Predict delinquency for a JSON request containing a `cohorts` array."""
         try:
             payload = json.loads(request)
         except json.JSONDecodeError as error:
-            raise ValueError("La solicitud de fraude debe ser un objeto JSON válido.") from error
-        if not isinstance(payload, dict) or set(payload) != {"transactions"}:
-            raise ValueError("La solicitud debe contener únicamente el campo transactions.")
+            raise ValueError("La solicitud de cohortes debe ser un objeto JSON válido.") from error
+        if not isinstance(payload, dict) or set(payload) != {"cohorts"}:
+            raise ValueError("La solicitud debe contener únicamente el campo cohorts.")
         return await asyncio.to_thread(
-            self.analyze_transactions, payload["transactions"]
+            self.analyze_cohorts, payload["cohorts"]
         )
 
 
@@ -460,9 +464,9 @@ class ResearcherAgent(Agent):
                     "Usa las herramientas para obtener evidencia de cartera. "
                     "Si falta información imprescindible, formula una pregunta "
                     "concreta y espera la respuesta, sin inventar supuestos. "
-                    "Para clasificar transacciones usa detectar_fraude cuando "
-                    "se proporcionen todos sus campos requeridos. Sus resultados "
-                    "son predicciones del modelo, no una confirmación de fraude. "
+                    "Para predecir morosidad a MOB 6 usa predecir_morosidad cuando "
+                    "se proporcionen todos los campos requeridos de la cohorte. "
+                    "Sus resultados no son detecciones de fraude. "
                     "Si el contexto incluye transacciones priorizadas de fraude, "
                     "usa sus números, puntuaciones y montos para responder con "
                     "ejemplos concretos, respetando el orden y alcance indicados. "
@@ -853,11 +857,13 @@ class MultiAgentSystem:
     def fraud_detector_tools(self) -> list[AgentTool]:
         return list(self._agents[AgentRole.FRAUD_DETECTOR].tools)
 
-    def detect_fraud(self, transactions: list[dict[str, Any]]) -> dict[str, Any]:
+    def predict_cohort_delinquency(
+        self, cohorts: list[dict[str, Any]]
+    ) -> dict[str, Any]:
         detector = self._agents[AgentRole.FRAUD_DETECTOR]
         if not isinstance(detector, FraudDetectionAgent):
-            raise TypeError("El rol de detección de fraude no usa FraudDetectionAgent.")
-        return detector.analyze_transactions(transactions)
+            raise TypeError("El rol de morosidad no usa FraudDetectionAgent.")
+        return detector.analyze_cohorts(cohorts)
 
     async def create_presentation(self, question: str, answer: str) -> dict[str, Any]:
         builder = self._agents[AgentRole.BUILDER]

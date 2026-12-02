@@ -1,25 +1,24 @@
-# Detect fraud
+# Fraud detection limitations
 
 ## Purpose
-Use the C4.5 fraud detector to classify transaction records using the existing
-fraud-detection training pipeline.
+The cohort decision tree in the frontend predicts delinquency at MOB 6; it is
+not a fraud detector. Do not present its output as a fraud classification.
 
 ## Required inputs
-- One or more transaction objects containing every model feature.
-- Numeric values for `Time`, `V1` through `V28`, and `Amount`.
-- The local labeled training dataset at `database/creditcard.csv`.
+- Cohort features: `VINTAGE`, `STRATEGY`, `STRATEGY_SEGMENT`, `PRODUCT`,
+  `CHANNEL`, `AGE_TAG`, `SCORE_TAG`, and `ACCOUNTS`.
+- The tuned model at `models/cohort_decision_tree_tuned.joblib`.
 
 ## Procedure
-Call `detectar_fraude` with up to 20 feature-complete transactions. The tool
-trains the configured C4.5 tree from the training split on first use and then
-returns the classification, score, threshold, and decision path for each row.
-The optional `Class` label is not an input feature and must not be used to score
-a transaction.
+Use the cohort prediction tab and its `predecir_morosidad` tool for the
+delinquency target. For a fraud request, state that this interface does not
+provide fraud classification rather than applying the cohort model.
 
 ## Forbidden behavior
-- Do not invent, infer, or silently omit transaction feature values.
-- Do not claim a model prediction or score confirms fraud or proves legitimacy.
-- Do not describe the model as independently validated for operational decisions.
-- Do not use portfolio aggregates or synthetic examples as fraud evidence.
-- If the training dataset or required variables are unavailable, report the
-  explicit tool error instead of presenting a successful detection.
+- Do not label cohort predictions as fraud or legitimacy classifications.
+- Do not infer causes or recommend operational actions from model predictions.
+- Do not treat predicted probabilities as necessarily calibrated.
+- Do not claim the tuned model has been independently validated for operational
+  decisions.
+- If the tuned model or cohort features are unavailable, report the explicit
+  error instead of presenting a successful prediction.

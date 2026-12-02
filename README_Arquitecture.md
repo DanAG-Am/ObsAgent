@@ -17,7 +17,7 @@ For setup and runnable commands, see [set_up.md](./set_up.md).
 | Cómo funciona | Registered tools, agent flow, guides, dictionary, and limits |
 | Conversar con ObsAgent | Multi-agent chat and local file attachments |
 | Panel de cartera | Deterministic dashboard queries and dashboard chat |
-| Detección de fraude | C4.5 batch classification and downloadable results |
+| Predicción de morosidad | Tuned cohort decision tree and downloadable predictions |
 
 The sidebar accepts a custom ChromaDB directory. The app creates
 `QueryService(chroma_path)`, cached by the Streamlit data-resource cache.
@@ -29,12 +29,12 @@ Dashboard snapshots and cohorts are cached separately for five minutes.
 Streamlit
   ├── Chat ───────────────► QueryService ──► MultiAgentSystem
   ├── Dashboard ──────────► QueryService ──► precomputed_queries.py
-  └── Fraud CSV tab ──────► fraud_detection.py + FraudDetectionAgent
+  └── Cohort CSV tab ─────► cohort/predict.py + tuned decision tree
 
 MultiAgentSystem
   ├── Orchestrator ── decides whether evidence is needed
   ├── Researcher ──── bounded tool-calling loop
-  ├── FraudDetector ─ C4.5 classification and Ollama explanation
+  ├── Cohort predictor ─ tuned tree prediction and Ollama explanation
   └── Builder ─────── Spanish answer and artifact request
 ```
 
@@ -93,7 +93,7 @@ Registered tools are:
 | `vintage_comparison` | Compare two vintages at the same MOB. |
 | `segment_ranking` | Rank groups by a supported metric. |
 | `anomaly_candidates` | Find IQR-based outliers for a dimension and metric. |
-| `detectar_fraude` | Classify up to 20 transactions with C4.5 and an explanation. |
+| `predecir_morosidad` | Predict delinquency at MOB 6 for up to 20 cohorts with the tuned decision tree. |
 | `validar_csv_local` | Check source CSV structure and selected reconciliations. |
 | `consultar_diccionario` | Read a complete variable definition. |
 | `consultar_skill` | Read an allowlisted skill-guide section. |
@@ -109,18 +109,14 @@ database records or query results.
 Skill guides are read-only instructions in `SKILLS/`. `consultar_skill`
 returns guide content but does not execute or verify a documented procedure.
 
-### Fraud detector
+### Cohort predictor
 
-`multi_agent_framework/fraud_detection.py` processes uploaded CSV files.
-It validates the model's numeric columns, applies C4.5 in bounded batches, and
-creates a complete CSV download and a prioritized preview.
-
-`FraudDetectionAgent` combines C4.5 output with Ollama explanation text.
-The C4.5 classifier remains the source of classification and score. The model
-does not confirm fraud and does not replace the decision tree's result.
-
-The full CSV flow accepts 10,000-row batches. It shows at most 20 fraudulent
-transactions, sorted by descending score with stable input-order ties.
+The cohort tab uses `fraud_detection/cohort/predict.py` to load
+`models/cohort_decision_tree_tuned.joblib`, predict `delinquency_at_mob6`, and
+provide a complete CSV download with a preview of the 20 highest predicted
+probabilities. The target column may be present in the input CSV, but is never
+passed to the model as a feature. These are delinquency predictions, not fraud
+detections.
 
 ### Builder
 
@@ -238,7 +234,7 @@ It does not add endpoint authentication or HTTPS support.
 | `multi_agent_framework/query_service.py` | Public integration API |
 | `multi_agent_framework/agent_manager.py` | Agent roles, prompts, tools, and orchestration |
 | `multi_agent_framework/conversation_context.py` | Source isolation and bounded chat context |
-| `multi_agent_framework/fraud_detection.py` | Batch C4.5 CSV classification |
+| `fraud_detection/cohort/predict.py` | Tuned cohort-tree CSV predictions |
 | `multi_agent_framework/file_context.py` | In-memory attachment extraction |
 | `multi_agent_framework/local_validation.py` | Source CSV validation |
 | `multi_agent_framework/variable_dictionary.py` | Source-variable dictionary |

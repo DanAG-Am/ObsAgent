@@ -6,11 +6,13 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 import streamlit as st
+import pandas as pd
 from openpyxl import load_workbook
 from pptx import Presentation
 from pypdf import PdfReader
 from streamlit.testing.v1 import AppTest
 
+from fraud_detection.cohort.preprocessing import FEATURES, TARGET
 from multi_agent_framework.query_service import QueryService
 
 
@@ -676,9 +678,12 @@ def test_dashboard_chat_uses_current_view_and_resets_follow_up_context_on_filter
         assert payload["historial_anterior_omitido"] is True
         assert len(app.session_state["dashboard_messages"]) == 6
         assert not app.exception
-        app.button(key="dashboard_fraud_detection").click().run()
-        assert app.session_state["obsagent_tabs"] == "Detección de fraude"
-        assert any("conjunto de entrenamiento requerido" in warning.value for warning in app.warning)
+        app.button(key="dashboard_cohort_prediction").click().run()
+        assert app.session_state["obsagent_tabs"] == "Predicción de morosidad"
+        assert any(
+            item.value == "Predicción de morosidad a MOB 6"
+            for item in app.subheader
+        )
 
 
 def test_guide_status_uses_concise_available_label():
@@ -732,13 +737,13 @@ def test_navigation_tabs_and_home_shortcuts_follow_requested_order():
             "Cómo funciona",
             "Conversar con ObsAgent",
             "Panel de cartera",
-            "Detección de fraude",
+            "Predicción de morosidad",
         ]
         shortcuts = (
             ("home_capabilities", "Cómo funciona"),
             ("home_chat", "Conversar con ObsAgent"),
             ("home_dashboard", "Panel de cartera"),
-            ("home_fraud", "Detección de fraude"),
+            ("home_cohort_prediction", "Predicción de morosidad"),
         )
         shortcut_keys = {key for key, _ in shortcuts}
         assert [
@@ -1309,168 +1314,206 @@ def test_explicit_pptx_request_overrides_export_refusal_when_results_are_availab
         assert any("archivo solicitado está listo" in item.value.casefold() for item in app.success)
 
 
-def test_fraud_view_uses_real_detector_and_reports_missing_training_data():
+def _cohort_prediction_result(total=2, predicted=1):
+    rows = []
+    for index in range(min(total, 20)):
+        row = {
+            "cohort_number": index + 1,
+            **{
+                feature: (
+                    202401 + index
+                    if feature == "VINTAGE"
+                    else index + 1
+                    if feature == "ACCOUNTS"
+                    else f"category-{index}"
+                )
+                for feature in FEATURES
+            },
+        }
+        row["predicted_delinquency_at_mob6"] = int(index < predicted)
+        row["probability_delinquency_at_mob6"] = 0.99 - index * 0.01
+        rows.append(row)
+    return {
+        "tipo": "prediccion_morosidad_cohortes",
+        "modelo": "Árbol de decisión ajustado",
+        "objetivo": TARGET,
+        "aviso": "Las predicciones estiman morosidad a MOB 6.",
+        "cohortes_analizadas": total,
+        "resumen": {
+            "morosidad_predicha": predicted,
+            "sin_morosidad_predicha": total - predicted,
+        },
+        "resultados": rows,
+    }
+
+
+def test_cohort_prediction_view_uses_tuned_model_and_reports_missing_artifact():
     with (
         TemporaryDirectory() as temp_dir,
         patch.object(QueryService, "__init__", return_value=None),
         patch.object(QueryService, "available_tools", return_value=[]),
-        patch("multi_agent_framework.fraud_detection.TRAINING_DATA_PATH", Path(temp_dir) / "missing.csv"),
+        patch(
+            "fraud_detection.cohort.predict.DEFAULT_MODEL_PATH",
+            Path(temp_dir) / "missing.joblib",
+        ),
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
-        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.session_state["obsagent_tabs"] = "Predicción de morosidad"
         app.run()
         assert not app.exception
-        assert any(item.value == "Detección de fraude con C4.5" for item in app.subheader)
-        assert any("conjunto de entrenamiento requerido" in warning.value for warning in app.warning)
+        assert any(
+            item.value == "Predicción de morosidad a MOB 6"
+            for item in app.subheader
+        )
+        assert any("árbol ajustado requerido" in warning.value for warning in app.warning)
         assert not any("datos inventados" in item.value.lower() for item in app.markdown)
-        app.session_state["fraud_detection_result"] = {
-            "aviso": "Las predicciones son señales.",
-            "interpretation": "El clasificador no confirma fraude.",
-            "resultados": [],
-        }
+        app.session_state["cohort_prediction_result"] = _cohort_prediction_result()
         app.run()
         assert any(
-            item.value == "El clasificador no confirma fraude."
-            for item in app.info
+            "Cohortes analizadas: 2" in item.value
+            and "Con morosidad predicha: 1" in item.value
+            for item in app.markdown
         )
-        fraud_questions = next(
+        cohort_questions = next(
             pill for pill in app.pills
-            if pill.key.startswith("fraud_suggested_questions_")
+            if pill.key.startswith("cohort_suggested_questions_")
         )
-        assert len(fraud_questions.options) == 5
+        assert len(cohort_questions.options) == 5
         app.session_state["obsagent_tabs"] = "Conversar con ObsAgent"
         app.run()
         assert not app.exception
         assert app.session_state["obsagent_messages"] == []
 
 
-def test_fraud_chat_offers_five_contextual_questions_after_classification():
+def test_cohort_chat_offers_five_contextual_questions_after_prediction():
     with (
         patch.object(QueryService, "__init__", return_value=None),
         patch.object(QueryService, "available_tools", return_value=[]),
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
-        app.session_state["fraud_detection_result"] = {
-            "aviso": "Las clasificaciones son señales del modelo.",
-            "interpretation": "Revisa las transacciones marcadas.",
-            "resultados": [],
-        }
-        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.session_state["cohort_prediction_result"] = _cohort_prediction_result()
+        app.session_state["obsagent_tabs"] = "Predicción de morosidad"
         app.run()
 
-        fraud_questions = next(
+        cohort_questions = next(
             pill for pill in app.pills
-            if pill.key.startswith("fraud_suggested_questions_")
+            if pill.key.startswith("cohort_suggested_questions_")
         )
-        assert len(fraud_questions.options) == 5
+        assert len(cohort_questions.options) == 5
 
 
-def test_fraud_view_renders_classification_when_interpretation_fails():
-    result = {
-        "aviso": "Las clasificaciones son señales del modelo.",
-        "interpretation_error": "fraud model unavailable",
-        "resultados": [{
-            "transaccion": 1,
-            "risk_level": "Fraudulent",
-            "fraud_probability": 0.9,
-            "threshold": 0.6,
-            "risk_reasons": [],
-            "explanation": "C4.5 explanation",
+def test_cohort_prediction_view_renders_tuned_model_results():
+    result = _cohort_prediction_result()
+    decision = {
+        "steps": [{
+            "feature": "ACCOUNTS",
+            "value": 2.0,
+            "operator": "<=",
+            "threshold": 8.5,
+            "branch": "izquierda",
         }],
+        "leaf_node": 42,
+        "predicted_delinquency_at_mob6": 1,
+        "probability_delinquency_at_mob6": 0.99,
     }
     with (
         patch.object(QueryService, "__init__", return_value=None),
         patch.object(QueryService, "available_tools", return_value=[]),
         patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
+        patch.object(st, "code", wraps=st.code) as code_block,
+        patch.object(st, "write", wraps=st.write) as writes,
+        patch(
+            "fraud_detection.cohort.predict.explain_cohort_prediction",
+            return_value=decision,
+        ) as explain,
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
-        app.session_state["obsagent_tabs"] = "Detección de fraude"
-        app.session_state["fraud_detection_result"] = result
+        app.session_state["obsagent_tabs"] = "Predicción de morosidad"
+        app.session_state["cohort_prediction_result"] = result
         app.run()
 
         assert not app.exception
-        assert any(
-            "Las clasificaciones C4.5 están disponibles" in item.value
-            and "fraud model unavailable" in item.value
-            for item in app.warning
-        )
         rendered = next(
             call.args[0]
             for call in dataframes.call_args_list
-            if call.kwargs.get("alt") == "Clasificaciones de transacciones del modelo C4.5"
+            if call.kwargs.get("alt")
+            == "Predicciones de morosidad a MOB 6 por cohorte"
         )
-        assert rendered[0]["Clasificación"] == "Fraudulenta"
-        assert rendered[0]["Puntuación del modelo"] == 0.9
+        assert rendered[0]["predicted_delinquency_at_mob6"] == 1
+        assert rendered[0]["probability_delinquency_at_mob6"] == 0.99
+        app.selectbox(key="cohort_path_selection").select(1).run()
+        assert explain.call_args.args[0]["VINTAGE"] == 202402
+        assert "ACCOUNTS: 2 <= 8.5 -> rama izquierda" in code_block.call_args.args[0]
+        assert any(
+            "Resultado: morosidad predicha" in str(call.args[0])
+            for call in writes.call_args_list
+        )
 
 
-def test_fraud_upload_is_analyzed_only_on_submit_and_reused_on_rerun():
+def test_cohort_upload_is_predicted_only_on_submit_and_reused_on_rerun():
     uploaded = BytesIO(b"example")
     uploaded.file_id = "upload-1"
-    result = {
-        "tipo": "deteccion_fraude_c45",
-        "modelo": "C4.5",
-        "aviso": "Las clasificaciones son señales.",
-        "transacciones_analizadas": 35,
-        "resumen": {"fraudulentas": 2, "legitimas": 33},
-        "criterio_seleccion": "fraudulentas_por_puntuacion",
-        "resultados": [],
-    }
+    predictions = pd.DataFrame([
+        {
+            **{
+                feature: index + 1 if feature == "ACCOUNTS" else f"category-{index}"
+                for feature in FEATURES
+            },
+            TARGET: index,
+            "predicted_delinquency_at_mob6": index,
+            "probability_delinquency_at_mob6": 0.8 - index * 0.2,
+        }
+        for index in range(2)
+    ])
     original_uploader = st.file_uploader
 
     def uploader(*args, **kwargs):
-        if kwargs.get("key") == "fraud_detection_csv":
+        if kwargs.get("key") == "cohort_prediction_csv":
             return uploaded
         return original_uploader(*args, **kwargs)
 
     with (
         patch.object(QueryService, "__init__", return_value=None),
         patch.object(QueryService, "available_tools", return_value=[]),
-        patch.object(QueryService, "detect_fraud", new_callable=AsyncMock) as agent,
         patch.object(st, "file_uploader", side_effect=uploader),
-        patch("multi_agent_framework.fraud_detection.detect_fraud_csv", return_value=(result, b"report", [])) as analyze,
+        patch(
+            "fraud_detection.cohort.predict.predict_cohorts",
+            return_value=predictions,
+        ) as analyze,
         patch.object(st, "download_button", wraps=st.download_button) as download,
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
-        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.session_state["obsagent_tabs"] = "Predicción de morosidad"
         app.run()
         analyze.assert_not_called()
-        app.button(key="run_fraud_detection").click().run()
+        app.button(key="run_cohort_prediction").click().run()
         assert not app.exception
-        assert any("35" in item.value and "33" in item.value for item in app.markdown)
-        assert any(call.kwargs.get("data") == b"report" for call in download.call_args_list)
-        agent.assert_not_awaited()
+        assert any(
+            "Cohortes analizadas: 2" in item.value
+            and "Con morosidad predicha: 1" in item.value
+            for item in app.markdown
+        )
+        assert any(
+            call.kwargs.get("file_name") == "predicciones_morosidad_mob6.csv"
+            for call in download.call_args_list
+        )
         app.run()
         analyze.assert_called_once()
         uploaded.file_id = "upload-2"
         app.run()
-        assert app.session_state.get("fraud_detection_result") is None
+        assert app.session_state.get("cohort_prediction_result") is None
 
 
-def test_fraud_chat_receives_ranked_transactions_and_path_summary():
-    rows = [{
-        "transaccion": 100 + i,
-        "risk_level": "Fraudulent",
-        "fraud_probability": 0.9,
-        "threshold": 0.6,
-        "risk_reasons": [],
-        "explanation": "C4.5 explanation",
-        "decision_path": [{"feature": "V14"}, {"feature": "V14"}, {"feature": "V4"}],
-        "monto": float(1000 + i),
-    } for i in range(20)]
-    result = {
-        "tipo": "deteccion_fraude_c45",
-        "modelo": "C4.5",
-        "aviso": "Las clasificaciones son señales.",
-        "transacciones_analizadas": 284807,
-        "resumen": {"fraudulentas": 391, "legitimas": 284416},
-        "criterio_seleccion": "fraudulentas_por_puntuacion",
-        "resultados": rows,
+def test_cohort_chat_receives_ranked_predictions():
+    result = _cohort_prediction_result(total=100, predicted=35)
+    answer = {
+        "final_answer": "Las cohortes con mayor puntuación están priorizadas.",
+        "research_findings": {"tool_results": []},
     }
-    answer = {"final_answer": "Revisa las transacciones 100 y 101.", "research_findings": {"tool_results": []}}
     with (
         patch.object(QueryService, "__init__", return_value=None),
         patch.object(QueryService, "available_tools", return_value=[]),
@@ -1478,10 +1521,12 @@ def test_fraud_chat_receives_ranked_transactions_and_path_summary():
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
-        app.session_state["fraud_detection_result"] = result
-        app.session_state["obsagent_tabs"] = "Detección de fraude"
+        app.session_state["cohort_prediction_result"] = result
+        app.session_state["obsagent_tabs"] = "Predicción de morosidad"
         app.run()
-        app.chat_input(key="fraud_chat_input").set_value("¿Qué transacciones revisar primero?").run()
+        app.chat_input(key="cohort_chat_input").set_value(
+            "¿Qué cohortes tienen mayor probabilidad predicha?"
+        ).run()
 
         assert not app.exception
         payload = _request_payload(query.await_args)
@@ -1489,20 +1534,24 @@ def test_fraud_chat_receives_ranked_transactions_and_path_summary():
         assert payload["contexto_del_panel_recortado"] is False
         assert context["resumen"] == result["resumen"]
         assert context["priorizadas"] == [
-            [row["transaccion"], row["fraud_probability"], row["monto"]] for row in rows
+            {
+                "vintage": row["VINTAGE"],
+                "predicted_mob6": row["predicted_delinquency_at_mob6"],
+                "probability_mob6": row["probability_delinquency_at_mob6"],
+            }
+            for row in result["resultados"]
         ]
-        assert context["variables_en_rutas"] == {"V14": 20, "V4": 20}
-        assert "empates" in context["alcance"]
-        assert any("100 y 101" in item.value for item in app.markdown)
+        assert "ordenadas de forma estable" in context["alcance"]
+        assert any("mayor puntuación" in item.value for item in app.markdown)
 
 
-def test_fraud_tool_result_in_general_chat_keeps_model_warning():
+def test_cohort_tool_result_in_general_chat_keeps_delinquency_warning():
     result = {
-        "final_answer": "El modelo clasificó la transacción como sospechosa.",
+        "final_answer": "El modelo predijo morosidad para una cohorte.",
         "research_findings": {"tool_results": [{
-            "tool": "detectar_fraude",
-            "arguments": {"transactions": [{"V1": 1.0}]},
-            "result": {"tipo": "deteccion_fraude_c45"},
+            "tool": "predecir_morosidad",
+            "arguments": {"cohorts": [{"ACCOUNTS": 12}]},
+            "result": {"tipo": "prediccion_morosidad_cohortes"},
         }]},
     }
     with (
@@ -1513,9 +1562,9 @@ def test_fraud_tool_result_in_general_chat_keeps_model_warning():
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
         app.button(key="home_chat").click().run()
-        app.chat_input[0].set_value("Analiza esta transacción").run()
+        app.chat_input[0].set_value("Predice la morosidad de esta cohorte").run()
         assert not app.exception
-        assert "no confirman fraude" in app.session_state["obsagent_messages"][-1]["content"]
+        assert "no son detecciones de fraude" in app.session_state["obsagent_messages"][-1]["content"]
 
 
 if __name__ == "__main__":

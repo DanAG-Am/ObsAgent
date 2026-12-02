@@ -16,7 +16,7 @@ from multi_agent_framework.agent_manager import (
     ResearcherAgent,
 )
 from multi_agent_framework.agentlib.ollama import modelo_agente
-from multi_agent_framework.fraud_detection import fraud_feature_names
+from multi_agent_framework.fraud_detection import cohort_feature_names
 from multi_agent_framework.skill_guides import available_skill_guides, read_skill_guide
 from multi_agent_framework.variable_dictionary import (
     SOURCE_FIELDS,
@@ -340,8 +340,8 @@ def test_system_registers_fraud_detector_and_exposes_its_tool():
 
     detector = system._agents[AgentRole.FRAUD_DETECTOR]
     assert isinstance(detector, FraudDetectionAgent)
-    assert "detectar_fraude" in {tool.name for tool in system.researcher_tools()}
-    assert [tool.name for tool in system.fraud_detector_tools()] == ["detectar_fraude"]
+    assert "predecir_morosidad" in {tool.name for tool in system.researcher_tools()}
+    assert [tool.name for tool in system.fraud_detector_tools()] == ["predecir_morosidad"]
 
 
 def test_researcher_reports_actual_tool_arguments_and_failures():
@@ -546,68 +546,68 @@ def test_researcher_validates_local_csv_without_accepting_arbitrary_paths():
         raise AssertionError("El modelo no debe poder seleccionar archivos arbitrarios")
 
 
-def test_fraud_agent_tool_uses_c45_and_is_available_to_researcher():
+def test_cohort_agent_tool_uses_tuned_tree_and_is_available_to_researcher():
     detector = FraudDetectionAgent()
     researcher = ResearcherAgent(aggregates=object(), fraud_detector=detector)
-    tool = next(tool for tool in researcher.tools if tool.name == "detectar_fraude")
-    feature_names = tool.parameters["properties"]["transactions"]["items"]["required"]
-    transaction = {feature: 1.0 for feature in feature_names}
-    expected = {"tipo": "deteccion_fraude_c45", "resultados": []}
+    tool = next(tool for tool in researcher.tools if tool.name == "predecir_morosidad")
+    feature_names = tool.parameters["properties"]["cohorts"]["items"]["required"]
+    cohort = {feature: 1.0 for feature in feature_names}
+    expected = {"tipo": "prediccion_morosidad_cohortes", "resultados": []}
 
     with (
         patch(
-            "multi_agent_framework.agent_manager.detect_fraud_transactions",
+            "multi_agent_framework.agent_manager.predict_cohort_delinquency",
             return_value=expected,
-        ) as detect,
+        ) as predict,
         patch("multi_agent_framework.agent_manager.chat", side_effect=[
             {"role": "assistant", "tool_calls": [{"function": {
-                "name": "detectar_fraude",
-                "arguments": {"transactions": [transaction]},
+                "name": "predecir_morosidad",
+                "arguments": {"cohorts": [cohort]},
             }}]},
-            {"content": '{"interpretation":"Las predicciones son señales."}'},
+            {"content": '{"interpretation":"Predicción del modelo."}'},
             {"role": "assistant", "content": "Clasificación del modelo."},
         ]) as model,
     ):
         result = asyncio.run(researcher.execute("Clasifica esta transacción"))
 
     assert tool.parameters["additionalProperties"] is False
-    assert tool.parameters["properties"]["transactions"]["maxItems"] == 20
+    assert tool.parameters["properties"]["cohorts"]["maxItems"] == 20
     assert result["tool_results"][0]["result"] == {
         **expected,
-        "interpretation": "Las predicciones son señales.",
+        "interpretation": "Predicción del modelo.",
     }
-    detect.assert_called_once_with([transaction])
-    assert "detectar_fraude" in {
+    predict.assert_called_once_with([cohort])
+    assert "predecir_morosidad" in {
         schema["function"]["name"] for schema in model.call_args_list[0].args[1]
     }
-    assert "predicciones del modelo" in model.call_args_list[0].args[0][0]["content"]
+    assert "morosidad a MOB 6" in model.call_args_list[0].args[0][0]["content"]
     assert model.call_args_list[1].kwargs["modelo"] == modelo_agente("fraud")
     assert "analizar_fraude_simulado" not in {
         schema["function"]["name"] for schema in model.call_args_list[0].args[1]
     }
 
 
-def test_fraud_tool_reports_missing_training_data():
+def test_cohort_tool_reports_missing_tuned_model():
     detector = FraudDetectionAgent()
     researcher = ResearcherAgent(aggregates=object(), fraud_detector=detector)
-    feature_names = fraud_feature_names()
-    transaction = {feature: 1.0 for feature in feature_names}
+    feature_names = cohort_feature_names()
+    cohort = {feature: 1.0 for feature in feature_names}
     with (
         patch(
-            "multi_agent_framework.agent_manager.detect_fraud_transactions",
-            side_effect=FileNotFoundError("training CSV is missing"),
+            "multi_agent_framework.agent_manager.predict_cohort_delinquency",
+            side_effect=FileNotFoundError("tuned model is missing"),
         ),
         patch("multi_agent_framework.agent_manager.chat", side_effect=[
             {"role": "assistant", "tool_calls": [{"function": {
-                "name": "detectar_fraude",
-                "arguments": {"transactions": [transaction]},
+                "name": "predecir_morosidad",
+                "arguments": {"cohorts": [cohort]},
             }}]},
-            {"role": "assistant", "content": "No hay datos de entrenamiento."},
+            {"role": "assistant", "content": "No está disponible el modelo ajustado."},
         ]),
     ):
-        result = asyncio.run(researcher.execute("Clasifica esta transacción"))
+        result = asyncio.run(researcher.execute("Predice la morosidad de esta cohorte"))
 
-    assert result["tool_results"][0]["result"]["error"] == "training CSV is missing"
+    assert result["tool_results"][0]["result"]["error"] == "tuned model is missing"
 
 
 if __name__ == "__main__":
