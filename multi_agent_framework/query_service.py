@@ -57,10 +57,12 @@ class QueryService:
     async def create_presentation(self, question: str, answer: str) -> dict[str, Any]:
         return await self._system.create_presentation(question, answer)
 
-    async def detect_fraud(
-        self, transactions: list[dict[str, Any]]
+    async def predict_cohort_delinquency(
+        self, cohorts: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(self._system.detect_fraud, transactions)
+        return await asyncio.to_thread(
+            self._system.predict_cohort_delinquency, cohorts
+        )
 
     def available_tools(self) -> list[dict[str, str]]:
         return [

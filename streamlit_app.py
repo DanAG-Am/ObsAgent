@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from collections import Counter
 from io import BytesIO
 from typing import Any
 
@@ -15,6 +14,12 @@ import requests
 import streamlit as st
 
 from ChromaDB.precomputed_queries import combine_cohort_summaries
+from fraud_detection.cohort.predict import (
+    DEFAULT_MODEL_PATH,
+    explain_cohort_prediction,
+    predict_cohorts,
+)
+from fraud_detection.cohort.preprocessing import FEATURES, TARGET
 from multi_agent_framework.agent_manager import DEFAULT_CHROMA_PATH
 from multi_agent_framework.artifact_intent import requested_artifact_type, requests_csv_export
 from multi_agent_framework.brand_assets import banamex_logo_png
@@ -29,11 +34,6 @@ from multi_agent_framework.file_context import (
     MAX_UPLOAD_FILES,
     UploadedFileContext,
     extract_uploaded_file,
-)
-from multi_agent_framework.fraud_detection import (
-    MAX_FRAUD_TRANSACTIONS,
-    TRAINING_DATA_PATH,
-    detect_fraud_csv,
 )
 from multi_agent_framework.local_validation import validate_local_csv
 from multi_agent_framework.powerpoint_report import build_presentation
@@ -212,12 +212,12 @@ SUGGESTED_QUESTIONS = {
         "Resume la clasificación por cosecha y explica su alcance.",
         "¿Cuántas cuentas y qué valor muestra la selección actual?",
     ),
-    "fraud": (
-        "Resume las clasificaciones y señales del análisis.",
-        "¿Qué transacciones se clasificaron como sospechosas o fraudulentas?",
-        "¿Qué factores explican las clasificaciones?",
-        "¿Qué transacciones conviene revisar primero según el resultado?",
-        "Explica las limitaciones del detector en este análisis.",
+    "cohort": (
+        "Resume las predicciones de morosidad a MOB 6.",
+        "¿Qué cohortes tienen mayor probabilidad predicha de morosidad?",
+        "¿Cuántas cohortes fueron clasificadas con morosidad?",
+        "¿Qué significa la puntuación del modelo?",
+        "Explica las limitaciones de estas predicciones.",
     ),
 }
 
@@ -504,8 +504,8 @@ def render_conversation(
     source_path: str | None = None, widget_prefix: str | None = None,
 ) -> None:
     all_messages = st.session_state.setdefault(state_key, [])
-    fraud_chat = state_key == "fraud_messages"
-    dashboard = dashboard_context is not None and not fraud_chat
+    cohort_chat = state_key == "cohort_messages"
+    dashboard = dashboard_context is not None and not cohort_chat
     prefix = widget_prefix if widget_prefix is not None else ("dashboard_" if dashboard else "")
     pending_requests = st.session_state.setdefault(f"{state_key}_pending_requests", {})
     for message in all_messages:
@@ -542,11 +542,11 @@ def render_conversation(
     if not messages:
         st.info(
             "Escribe una pregunta sobre la vista actual."
-            if dashboard or fraud_chat else
+            if dashboard or cohort_chat else
             "Empieza con una pregunta, por ejemplo: «¿Qué cosechas tienen la mayor tasa de morosidad?»"
         )
         suggestion_group = (
-            "fraud" if fraud_chat else "dashboard" if dashboard else "portfolio"
+            "cohort" if cohort_chat else "dashboard" if dashboard else "portfolio"
         )
         with suggestions_slot.container():
             suggested_question = st.pills(
@@ -580,7 +580,7 @@ def render_conversation(
                 )
 
     prompt = st.chat_input(
-        "Pregunta sobre estos resultados de fraude" if fraud_chat else
+        "Pregunta sobre estas predicciones de morosidad" if cohort_chat else
         "Pregunta sobre los datos del panel" if dashboard else
         "Por ejemplo: Compara cosechas recientes por tasa de morosidad",
         key=f"{prefix}chat_input",
@@ -628,7 +628,18 @@ def render_conversation(
                     not isinstance(call, dict) for call in tool_results
                 ):
                     raise ValueError("El agente devolvió resultados de herramientas no válidos.")
-                if (dashboard_context and dashboard_context.get("tipo") == "deteccion_fraude_c45") or any(
+                if (
+                    dashboard_context
+                    and dashboard_context.get("tipo") == "prediccion_morosidad_cohortes"
+                ) or any(
+                    call.get("tool") == "predecir_morosidad"
+                    for call in tool_results
+                ):
+                    answer = (
+                        "**Estas predicciones estiman morosidad a MOB 6; no son "
+                        "detecciones de fraude ni decisiones operativas.**\n\n" + answer
+                    )
+                elif (dashboard_context and dashboard_context.get("tipo") == "deteccion_fraude_c45") or any(
                     call.get("tool") == "detectar_fraude" for call in tool_results
                 ):
                     answer = (
@@ -994,8 +1005,8 @@ except (RuntimeError, ValueError, requests.exceptions.RequestException) as error
     show_error(error)
     st.stop()
 
-home_tab, capabilities_tab, chat_tab, dashboard_tab, fraud_tab = st.tabs(
-    ["Inicio", "Cómo funciona", "Conversar con ObsAgent", "Panel de cartera", "Detección de fraude"],
+home_tab, capabilities_tab, chat_tab, dashboard_tab, cohort_tab = st.tabs(
+    ["Inicio", "Cómo funciona", "Conversar con ObsAgent", "Panel de cartera", "Predicción de morosidad"],
     on_change="rerun",
     key="obsagent_tabs",
 )
@@ -1054,15 +1065,15 @@ with home_tab:
             )
     with detect:
         with st.container(border=True, height="stretch"):
-            st.markdown("### :material/security: Detecta fraude")
+            st.markdown("### :material/monitoring: Predice morosidad")
             st.caption(
-                "Clasifica transacciones con el detector C4.5 disponible."
+                "Predice morosidad a MOB 6 con el árbol de decisión ajustado."
             )
             st.button(
-                "Analizar transacciones",
-                key="home_fraud",
+                "Analizar cohortes",
+                key="home_cohort_prediction",
                 on_click=select_view,
-                args=("Detección de fraude",),
+                args=("Predicción de morosidad",),
                 icon=":material/arrow_forward:",
                 width="stretch",
             )
@@ -1131,140 +1142,180 @@ with capabilities_tab:
                         "indicador, periodo y filtros solicitados."
                     )
 
-with fraud_tab:
-    if fraud_tab.open:
-        st.subheader("Detección de fraude con C4.5", icon=":material/security:")
+with cohort_tab:
+    if cohort_tab.open:
+        st.subheader("Predicción de morosidad a MOB 6", icon=":material/monitoring:")
         st.caption(
-            "Carga un CSV con las variables del modelo para clasificar todas sus "
-            "transacciones. Si incluye `Class`, esa etiqueta se ignora al clasificar."
+            "Carga un CSV con las variables de cohorte del árbol ajustado. "
+            "Si incluye `delinquency_at_mob6`, esa columna se conserva en la "
+            "descarga, pero no se usa para predecir."
         )
-        if not TRAINING_DATA_PATH.is_file():
+        if not DEFAULT_MODEL_PATH.is_file():
             st.warning(
-                "No se encontró el conjunto de entrenamiento requerido en "
-                f"`{TRAINING_DATA_PATH}`. Agrega ese archivo para habilitar las "
-                "clasificaciones."
+                "No se encontró el árbol ajustado requerido en "
+                f"`{DEFAULT_MODEL_PATH}`."
             )
         uploaded_file = st.file_uploader(
-            "CSV de transacciones",
+            "CSV de cohortes",
             type=["csv"],
-            key="fraud_detection_csv",
+            key="cohort_prediction_csv",
         )
         upload_id = uploaded_file.file_id if uploaded_file is not None else None
-        if st.session_state.get("fraud_upload_id") != upload_id:
-            st.session_state["fraud_upload_id"] = upload_id
-            st.session_state.pop("fraud_detection_result", None)
-            st.session_state.pop("fraud_detection_csv_result", None)
+        if st.session_state.get("cohort_upload_id") != upload_id:
+            st.session_state["cohort_upload_id"] = upload_id
+            st.session_state.pop("cohort_prediction_result", None)
+            st.session_state.pop("cohort_prediction_csv_result", None)
+            st.session_state.pop("cohort_path_selection", None)
         if uploaded_file is not None and st.button(
-            "Analizar transacciones", key="run_fraud_detection"
+            "Predecir morosidad", key="run_cohort_prediction"
         ):
-            st.session_state.pop("fraud_detection_result", None)
-            st.session_state.pop("fraud_detection_csv_result", None)
+            st.session_state.pop("cohort_prediction_result", None)
+            st.session_state.pop("cohort_prediction_csv_result", None)
+            st.session_state.pop("cohort_path_selection", None)
             try:
-                with st.spinner("Clasificando las transacciones..."):
-                    result, report, sample = detect_fraud_csv(uploaded_file)
-                    if result["transacciones_analizadas"] <= MAX_FRAUD_TRANSACTIONS:
-                        result = asyncio.run(service.detect_fraud(sample))
-                    st.session_state["fraud_detection_result"] = result
-                    st.session_state["fraud_detection_csv_result"] = report
-            except (OSError, RuntimeError, ValueError) as error:
-                st.error(f"No se pudo analizar el archivo: {error}")
-
-        fraud_result = st.session_state.get("fraud_detection_result")
-        if (
-            fraud_result and fraud_result.get("resumen")
-            and fraud_result.get("criterio_seleccion") != "fraudulentas_por_puntuacion"
-        ):
-            st.session_state.pop("fraud_detection_result", None)
-            st.session_state.pop("fraud_detection_csv_result", None)
-            fraud_result = None
-            st.info("Vuelve a analizar el archivo para ver las transacciones priorizadas.")
-        if fraud_result:
-            st.warning(fraud_result["aviso"])
-            summary = fraud_result.get("resumen")
-            if summary:
-                st.write(
-                    f'Transacciones analizadas: {fraud_result["transacciones_analizadas"]:,}. '
-                    f'Fraudulentas: {summary["fraudulentas"]:,}; '
-                    f'legítimas: {summary["legitimas"]:,}.'
-                )
-                if fraud_result["resultados"]:
-                    st.caption(
-                        f"Se muestran hasta {MAX_FRAUD_TRANSACTIONS} transacciones "
-                        "clasificadas como fraudulentas, ordenadas por puntuación "
-                        "descendente; los empates siguen el orden del archivo. "
-                        "El chat recibe sus números, puntuaciones, montos y un resumen "
-                        "de las variables de sus rutas de decisión."
+                with st.spinner("Calculando predicciones de morosidad..."):
+                    predictions = predict_cohorts(uploaded_file)
+                    total = len(predictions)
+                    predictions.insert(0, "cohort_number", range(1, total + 1))
+                    predicted_delinquency = int(
+                        predictions["predicted_delinquency_at_mob6"].eq(1).sum()
                     )
-                else:
-                    st.info("El modelo no clasificó ninguna transacción como fraudulenta.")
-                st.caption(
-                    "Descarga el CSV para consultar todas las clasificaciones. "
-                    "El contexto del chat se envía al servidor Ollama configurado."
-                )
-            report = st.session_state.get("fraud_detection_csv_result")
+                    preview_columns = [
+                        "cohort_number",
+                        *FEATURES,
+                        "predicted_delinquency_at_mob6",
+                        "probability_delinquency_at_mob6",
+                    ]
+                    preview = predictions.sort_values(
+                        "probability_delinquency_at_mob6",
+                        ascending=False,
+                        kind="stable",
+                    ).head(20)[preview_columns]
+                    result = {
+                        "tipo": "prediccion_morosidad_cohortes",
+                        "modelo": "Árbol de decisión ajustado",
+                        "objetivo": TARGET,
+                        "aviso": (
+                            "Las predicciones estiman morosidad a MOB 6; no son "
+                            "detecciones de fraude ni decisiones operativas."
+                        ),
+                        "cohortes_analizadas": total,
+                        "resumen": {
+                            "morosidad_predicha": predicted_delinquency,
+                            "sin_morosidad_predicha": total - predicted_delinquency,
+                        },
+                        "resultados": [
+                            {
+                                key: value.item() if hasattr(value, "item") else value
+                                for key, value in row.items()
+                            }
+                            for row in preview.to_dict(orient="records")
+                        ],
+                    }
+                    report = predictions.to_csv(index=False).encode("utf-8-sig")
+                    st.session_state["cohort_prediction_result"] = result
+                    st.session_state["cohort_prediction_csv_result"] = report
+            except (OSError, RuntimeError, ValueError) as error:
+                st.error(f"No se pudo predecir la morosidad: {error}")
+
+        cohort_result = st.session_state.get("cohort_prediction_result")
+        if cohort_result:
+            st.warning(cohort_result["aviso"])
+            summary = cohort_result["resumen"]
+            st.write(
+                f'Cohortes analizadas: {cohort_result["cohortes_analizadas"]:,}. '
+                f'Con morosidad predicha: {summary["morosidad_predicha"]:,}; '
+                f'sin morosidad predicha: {summary["sin_morosidad_predicha"]:,}.'
+            )
+            st.caption(
+                "Se muestran hasta 20 cohortes, ordenadas por probabilidad "
+                "predicha descendente; los empates conservan el orden del archivo. "
+                "La puntuación no necesariamente está calibrada."
+            )
+            report = st.session_state.get("cohort_prediction_csv_result")
             if report is not None:
                 st.download_button(
-                    "Descargar todas las clasificaciones",
+                    "Descargar todas las predicciones",
                     data=report,
-                    file_name="clasificaciones_fraude.csv",
+                    file_name="predicciones_morosidad_mob6.csv",
                     mime="text/csv",
-                    key="download_fraud_classifications",
-                )
-            interpretation = fraud_result.get("interpretation")
-            if isinstance(interpretation, str) and interpretation.strip():
-                st.info(interpretation)
-            interpretation_error = fraud_result.get("interpretation_error")
-            if isinstance(interpretation_error, str) and interpretation_error.strip():
-                st.warning(
-                    "Las clasificaciones C4.5 están disponibles, pero no se pudo "
-                    f"generar la interpretación adicional: {interpretation_error}"
+                    key="download_cohort_predictions",
                 )
             st.dataframe(
-                [{
-                    "Transacción": row["transaccion"],
-                    "Clasificación": {
-                        "Fraudulent": "Fraudulenta",
-                        "Suspicious": "Sospechosa",
-                        "Legitimate": "Legítima",
-                    }.get(row["risk_level"], row["risk_level"]),
-                    "Puntuación del modelo": row["fraud_probability"],
-                    "Umbral": row["threshold"],
-                    "Indicadores adicionales": "; ".join(row["risk_reasons"]),
-                    **({"Monto": row["monto"]} if "monto" in row else {}),
-                } for row in fraud_result["resultados"]],
+                cohort_result["resultados"],
                 hide_index=True,
-                alt="Clasificaciones de transacciones del modelo C4.5",
+                alt="Predicciones de morosidad a MOB 6 por cohorte",
             )
-            for row in fraud_result["resultados"]:
-                with st.expander(f"Explicación de la transacción {row['transaccion']}"):
-                    st.code(row["explanation"])
-            chat_context = fraud_result
-            if summary:
-                feature_counts: Counter[str] = Counter()
-                for row in fraud_result["resultados"]:
-                    feature_counts.update({step["feature"] for step in row["decision_path"]})
-                chat_context = {
-                    "tipo": fraud_result["tipo"],
-                    "modelo": fraud_result["modelo"],
-                    "transacciones_analizadas": fraud_result["transacciones_analizadas"],
-                    "resumen": summary,
-                    "alcance": (
-                        "Hasta 20 clasificadas como fraudulentas, por puntuación "
-                        "descendente; empates en orden del archivo. No son fraudes confirmados."
-                    ),
-                    "columnas_priorizadas": ["transaccion", "puntuacion", "monto"],
-                    "priorizadas": [
-                        [row["transaccion"], row["fraud_probability"], row["monto"]]
-                        for row in fraud_result["resultados"]
-                    ],
-                    "variables_en_rutas": dict(feature_counts.most_common(5)),
-                }
+            result_rows = cohort_result["resultados"]
+            selected_index = st.selectbox(
+                "Selecciona una cohorte para ver su ruta",
+                options=range(len(result_rows)),
+                format_func=lambda index: (
+                    f"Cohorte {result_rows[index]['cohort_number']} | "
+                    f"Vintage {result_rows[index]['VINTAGE']} | "
+                    f"{result_rows[index]['PRODUCT']}"
+                ),
+                key="cohort_path_selection",
+            )
+            selected_cohort = result_rows[selected_index]
+            st.subheader(
+                f"Ruta de decisión: cohorte {selected_cohort['cohort_number']}"
+            )
+            st.caption(
+                "En condiciones categóricas, 1/0 indica si la categoría "
+                "seleccionada coincide."
+            )
+            try:
+                decision = explain_cohort_prediction({
+                    feature: selected_cohort[feature] for feature in FEATURES
+                })
+                path_text = "\n".join(
+                    (
+                        f"{index}. {step['feature']}: {step['value']:g} "
+                        f"{step['operator']} {step['threshold']:g} "
+                        f"-> rama {step['branch']}"
+                    )
+                    for index, step in enumerate(decision["steps"], start=1)
+                )
+                st.code(path_text or "El árbol llegó directamente a una hoja.")
+                prediction_label = (
+                    "morosidad predicha"
+                    if decision["predicted_delinquency_at_mob6"] == 1
+                    else "sin morosidad predicha"
+                )
+                st.write(
+                    f"Resultado: {prediction_label}; probabilidad predicha de "
+                    f"morosidad a MOB 6: "
+                    f"{decision['probability_delinquency_at_mob6']:.1%}."
+                )
+            except (OSError, RuntimeError, ValueError) as error:
+                st.error(f"No se pudo obtener la ruta de decisión: {error}")
+            chat_context = {
+                "tipo": cohort_result["tipo"],
+                "modelo": cohort_result["modelo"],
+                "objetivo": cohort_result["objetivo"],
+                "cohortes_analizadas": cohort_result["cohortes_analizadas"],
+                "resumen": summary,
+                "alcance": (
+                    "Hasta 20 cohortes con mayor probabilidad predicha, ordenadas "
+                    "de forma estable. La columna objetivo de entrada, si existía, "
+                    "no se usó como predictor."
+                ),
+                "priorizadas": [
+                    {
+                        "vintage": row["VINTAGE"],
+                        "predicted_mob6": row["predicted_delinquency_at_mob6"],
+                        "probability_mob6": row["probability_delinquency_at_mob6"],
+                    }
+                    for row in cohort_result["resultados"]
+                ],
+            }
             render_conversation(
                 service,
-                "fraud_messages",
+                "cohort_messages",
                 dashboard_context=chat_context,
-                source_path=f"deteccion_c45:{upload_id}",
-                widget_prefix="fraud_",
+                source_path=f"prediccion_morosidad:{upload_id}",
+                widget_prefix="cohort_",
             )
 
 with dashboard_tab:
@@ -1272,11 +1323,11 @@ with dashboard_tab:
     st.caption("Selecciona un indicador y explora su distribución por cosecha.")
     if dashboard_tab.open:
         st.button(
-            "Abrir detector de fraude",
-            key="dashboard_fraud_detection",
+            "Abrir predictor de morosidad",
+            key="dashboard_cohort_prediction",
             on_click=select_view,
-            args=("Detección de fraude",),
-            help="Abrir el detector de transacciones C4.5.",
+            args=("Predicción de morosidad",),
+            help="Predecir morosidad a MOB 6 para cohortes.",
         )
         try:
             dashboard_snapshot = load_dashboard_snapshot(chroma_path)

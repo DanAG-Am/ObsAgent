@@ -77,7 +77,8 @@ OLLAMA_MODEL_FRAUD=qwen3.5:2b
 - Each `OLLAMA_MODEL_*` setting assigns a model to one agent.
 - The Researcher model should support tool calling.
 - All models must be available on the configured Ollama host.
-- The Fraud model explains C4.5 results; it does not change their classifications.
+- The cohort predictor explains tuned-tree delinquency predictions; it does not
+  detect fraud or change the model's results.
 - `.env` is ignored by Git. Do not commit private configuration or credentials.
 
 For Ollama on another machine:
@@ -169,8 +170,9 @@ Open the local URL printed by Streamlit.
   when requested.
 - **Portfolio dashboard:** calculates KPIs and rankings from the aggregate
   collection without Ollama. Filters apply across panels.
-- **Detección de fraude:** classifies an uploaded CSV with C4.5. The optional
-  `Class` column is ignored. Results can be explained, reviewed, and downloaded.
+- **Predicción de morosidad:** predicts `delinquency_at_mob6` from an uploaded
+  cohort CSV using `models/cohort_decision_tree_tuned.joblib`. The optional
+  target column is ignored as an input and retained in the downloaded results.
 - **Cómo funciona:** lists available tools and current limitations.
 
 ### Files and history
@@ -217,7 +219,7 @@ The role definitions and prompts are in
 |---|---|---|
 | 1 | Orchestrator | Routes the request and skips unnecessary research. |
 | 2 | Researcher | Uses tools to gather evidence. |
-| 3 | Fraud | Preserves C4.5 output and explains classifications when requested. |
+| 3 | Cohort predictor | Uses the tuned decision tree to predict delinquency at MOB 6. |
 | 4 | Builder | Writes the Spanish answer from the question and evidence. |
 
 There is no translation stage.

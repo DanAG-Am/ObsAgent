@@ -36,6 +36,7 @@ SOURCE_FIELDS = {
 
 TOOL_LABELS = {
     "detectar_fraude": "Detectar fraude con C4.5",
+    "predecir_morosidad": "Predecir morosidad con árbol ajustado",
     "validar_csv_local": "Validar el CSV local",
     "consultar_diccionario": "Consultar diccionario de variables",
     "consultar_skill": "Consultar guía",

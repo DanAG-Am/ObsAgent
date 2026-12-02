@@ -119,39 +119,40 @@ usa una sola herramienta analitica con esos filtros, sin cambiar la seleccion
 visible del panel.
 
 
-PESTANA: DETECCION DE FRAUDE
+PESTANA: PREDICCION DE MOROSIDAD
 
-La clasificacion no es una consulta precomputada de cartera: el detector C4.5
-calcula las predicciones despues de cargar y analizar el archivo.
+La prediccion no es una consulta precomputada de cartera: el arbol ajustado
+calcula morosidad a MOB 6 despues de cargar y analizar el archivo.
 
 Preparacion necesaria:
-- Comprueba que exista el conjunto de entrenamiento database/creditcard.csv.
-- Crea y carga una muestra CSV de 1 a 20 filas con las columnas Time, V1-V28 y
-  Amount. Puedes copiar las primeras filas de database/creditcard.csv.
-- La columna Class es opcional; si se incluye, se ignora al clasificar.
-- Pulsa "Analizar transacciones" y espera a que aparezcan los resultados antes
-  de escribir en el chat. No solicites que el chat vuelva a clasificar el CSV:
+- Comprueba que exista models/cohort_decision_tree_tuned.joblib.
+- Crea y carga un CSV con VINTAGE, STRATEGY, STRATEGY_SEGMENT, PRODUCT,
+  CHANNEL, AGE_TAG, SCORE_TAG y ACCOUNTS. delinquency_at_mob6 es opcional.
+- Si el CSV contiene delinquency_at_mob6, se conserva en la descarga, pero no
+  se usa como variable de entrada del modelo.
+- Pulsa "Predecir morosidad" y espera a que aparezcan los resultados antes
+  de escribir en el chat. No solicites que el chat vuelva a calcular el CSV:
   el analisis se ejecuta desde el boton de esta pestana.
 
 A. PREGUNTAS SOBRE EL RESULTADO YA CALCULADO
 
-F1. RESUMEN DEL ANALISIS
-Resume el numero de transacciones analizadas y los conteos de clasificaciones
-que muestra el resultado actual. No inventes detalles de transacciones que
-no aparezcan en la vista y no vuelvas a ejecutar el detector.
+M1. RESUMEN DEL ANALISIS
+Resume el numero de cohortes analizadas y los conteos de morosidad predicha
+que muestra el resultado actual. No inventes detalles que no aparezcan en la
+vista y no vuelvas a ejecutar el modelo.
 
-F2. ALCANCE DE LAS PREDICCIONES
-Explica que significan las clasificaciones C4.5 visibles y cual es su limite.
-Aclara que son predicciones del modelo, no confirmaciones de fraude. Basa la
-respuesta en el resultado actual y no vuelvas a ejecutar el detector.
+M2. ALCANCE DE LAS PREDICCIONES
+Explica que significan las predicciones de morosidad a MOB 6 y cual es su
+limite. Aclara que no son detecciones de fraude ni decisiones operativas.
+Basa la respuesta en el resultado actual y no vuelvas a ejecutar el modelo.
 
 B. LIMITE DE PREGUNTAS NUEVAS
 
-En esta pestana, una clasificacion nueva requiere cargar las transacciones en
-el CSV y pulsar "Analizar transacciones". El chat solo recibe el resumen y las
-transacciones priorizadas que aparecen en la vista; no le pidas que calcule
-otra metrica, cambie el umbral ni reclasifique datos que no esten en ese
-contexto. Si falta informacion, comprueba el CSV o la tabla de resultados.
+En esta pestana, una prediccion nueva requiere cargar las cohortes en el CSV y
+pulsar "Predecir morosidad". El chat solo recibe el resumen y las cohortes
+priorizadas que aparecen en la vista; no le pidas que calcule otra metrica ni
+prediga cohortes que no esten en ese contexto. Si falta informacion, comprueba
+el CSV o la tabla de resultados.
 
 
 REGISTRO

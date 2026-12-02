@@ -1,21 +1,26 @@
-"""C4.5 fraud scoring backed by the fraud_detection project."""
+"""Cohort delinquency prediction and C4.5 fraud scoring utilities."""
 
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from io import StringIO
 from pathlib import Path
 from typing import Any, BinaryIO
 
+import joblib
 import numpy as np
 import pandas as pd
 
+from fraud_detection.cohort.preprocessing import FEATURES, TARGET
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODEL_METADATA_PATH = PROJECT_ROOT / "models" / "model_metadata.json"
 TRAINING_DATA_PATH = PROJECT_ROOT / "database" / "creditcard.csv"
 MAX_FRAUD_TRANSACTIONS = 20
+MAX_COHORTS_PER_CALL = 20
+COHORT_MODEL_PATH = PROJECT_ROOT / "models" / "cohort_decision_tree_tuned.joblib"
 
 
 def _read_model_metadata() -> dict[str, Any]:
@@ -39,6 +44,85 @@ def fraud_feature_names() -> list[str]:
     metadata = _read_model_metadata()
     features = metadata["features"]
     return features
+
+
+def cohort_feature_names() -> list[str]:
+    return list(FEATURES)
+
+
+@lru_cache(maxsize=1)
+def load_cohort_model() -> Any:
+    return joblib.load(COHORT_MODEL_PATH)
+
+
+def predict_cohort_delinquency(cohorts: list[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(cohorts, list) or not cohorts:
+        raise ValueError("Proporciona al menos una cohorte para analizar.")
+    if len(cohorts) > MAX_COHORTS_PER_CALL:
+        raise ValueError(
+            f"Se pueden analizar hasta {MAX_COHORTS_PER_CALL} cohortes por llamada."
+        )
+
+    feature_names = cohort_feature_names()
+    validated_cohorts = []
+    for index, cohort in enumerate(cohorts, start=1):
+        if not isinstance(cohort, dict):
+            raise ValueError(
+                f"La cohorte {index} debe ser un objeto de variables y valores."
+            )
+        received = set(cohort)
+        missing = [feature for feature in feature_names if feature not in received]
+        extra = sorted(received - set(feature_names))
+        if missing or extra:
+            details = []
+            if missing:
+                details.append(f"faltan variables: {', '.join(missing)}")
+            if extra:
+                details.append(f"variables desconocidas: {', '.join(extra)}")
+            raise ValueError(f"Cohorte {index}: {'; '.join(details)}.")
+        validated_cohort = {}
+        for feature in feature_names:
+            value = cohort[feature]
+            if isinstance(value, np.generic):
+                value = value.item()
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (str, int, float))
+                or (isinstance(value, float) and not math.isfinite(value))
+                or (feature == "ACCOUNTS" and not isinstance(value, (int, float)))
+            ):
+                raise ValueError(
+                    f"Cohorte {index}: {feature} debe tener un valor válido."
+                )
+            validated_cohort[feature] = value
+        validated_cohorts.append(validated_cohort)
+
+    model = load_cohort_model()
+    frame = pd.DataFrame(validated_cohorts, columns=feature_names)
+    predictions = model.predict(frame)
+    probabilities = model.predict_proba(frame)
+    class_one_index = list(model.classes_).index(1)
+
+    return {
+        "tipo": "prediccion_morosidad_cohortes",
+        "modelo": "Árbol de decisión ajustado",
+        "objetivo": TARGET,
+        "aviso": (
+            "Las predicciones estiman morosidad a MOB 6; no son detecciones de "
+            "fraude ni decisiones operativas."
+        ),
+        "cohortes_analizadas": len(cohorts),
+        "resultados": [
+            {
+                "cohorte": index,
+                "predicted_delinquency_at_mob6": int(prediction),
+                "probability_delinquency_at_mob6": float(
+                    probabilities[index - 1][class_one_index]
+                ),
+            }
+            for index, prediction in enumerate(predictions, start=1)
+        ],
+    }
 
 
 @lru_cache(maxsize=1)
