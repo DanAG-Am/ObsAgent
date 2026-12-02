@@ -2,6 +2,10 @@
 
 import json
 import os
+import shutil
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import requests
 
@@ -12,6 +16,19 @@ _AGENT_MODEL_VARIABLES = {
     "builder": "OLLAMA_MODEL_BUILDER",
     "fraud": "OLLAMA_MODEL_FRAUD",
 }
+_CALL_METRICS = ContextVar("ollama_call_metrics", default=None)
+_APP_DISK_PATH = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+@contextmanager
+def collect_call_metrics():
+    """Collect calls in this execution context, including asyncio worker threads."""
+    calls = []
+    token = _CALL_METRICS.set(calls)
+    try:
+        yield calls
+    finally:
+        _CALL_METRICS.reset(token)
 
 
 def ruta_env():
@@ -331,28 +348,47 @@ def chat(mensajes, herramientas=None, temperatura=0.0, pensar=False, modelo=None
             f"Cambiala a:  {url.replace('https://', 'http://', 1)}"
         )
 
+    calls = _CALL_METRICS.get()
+    start = time.perf_counter()
+    datos = None
     try:
-        r = requests.post(f"{url}/api/chat", json=cuerpo, timeout=TIMEOUT)
-    except requests.exceptions.SSLError as e:
-        # Por si el https llega por la variable de entorno en vez del .env.
-        raise RuntimeError(
-            f"Error de TLS contra {url}. Ollama habla HTTP plano: el esquema "
-            f"tiene que ser http://, no https://.\n{e}"
-        ) from e
-    except requests.exceptions.ConnectionError as e:
-        _, motivo = origen_url(cfg)
-        pista = ("Si no es la que esperabas, revisa OLLAMA_DESTINO en el .env "
-                 "de la raíz: es la única palabra que elige el destino."
-                 if "OLLAMA_DESTINO=" in motivo
-                 else "No hay OLLAMA_DESTINO en el .env de la raíz, así que "
-                      "manda OLLAMA_BASE_URL. Pon OLLAMA_DESTINO y gana el .env.")
-        raise RuntimeError(
-            f"No pude conectarme a Ollama en {url}\n"
-            f"Esa dirección la decidió: {motivo}\n"
-            f"{pista}\n{e}"
-        ) from e
-    r.raise_for_status()
-    datos = r.json()
+        try:
+            r = requests.post(f"{url}/api/chat", json=cuerpo, timeout=TIMEOUT)
+        except requests.exceptions.SSLError as e:
+            # Por si el https llega por la variable de entorno en vez del .env.
+            raise RuntimeError(
+                f"Error de TLS contra {url}. Ollama habla HTTP plano: el esquema "
+                f"tiene que ser http://, no https://.\n{e}"
+            ) from e
+        except requests.exceptions.ConnectionError as e:
+            _, motivo = origen_url(cfg)
+            pista = ("Si no es la que esperabas, revisa OLLAMA_DESTINO en el .env "
+                     "de la raíz: es la única palabra que elige el destino."
+                     if "OLLAMA_DESTINO=" in motivo
+                     else "No hay OLLAMA_DESTINO en el .env de la raíz, así que "
+                          "manda OLLAMA_BASE_URL. Pon OLLAMA_DESTINO y gana el .env.")
+            raise RuntimeError(
+                f"No pude conectarme a Ollama en {url}\n"
+                f"Esa dirección la decidió: {motivo}\n"
+                f"{pista}\n{e}"
+            ) from e
+        r.raise_for_status()
+        datos = r.json()
+    finally:
+        if calls is not None:
+            elapsed = time.perf_counter() - start
+            try:
+                disk_used = shutil.disk_usage(_APP_DISK_PATH).used
+            except OSError:
+                disk_used = None
+            calls.append({
+                "model": cuerpo["model"],
+                "prompt_tokens": datos.get("prompt_eval_count") if isinstance(datos, dict) else None,
+                "response_tokens": datos.get("eval_count") if isinstance(datos, dict) else None,
+                "seconds": elapsed,
+                "disk_used_bytes": disk_used,
+                "completed": isinstance(datos, dict),
+            })
 
     # Ollama devuelve, junto al message, los contadores REALES de tokens de
     # esta llamada. Hasta aqui los tirabamos. No cambian el valor de retorno

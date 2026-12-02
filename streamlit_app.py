@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from io import BytesIO
@@ -21,6 +22,7 @@ from fraud_detection.cohort.predict import (
 )
 from fraud_detection.cohort.preprocessing import FEATURES, TARGET
 from multi_agent_framework.agent_manager import DEFAULT_CHROMA_PATH
+from multi_agent_framework.agentlib.ollama import collect_call_metrics
 from multi_agent_framework.artifact_intent import requested_artifact_type, requests_csv_export
 from multi_agent_framework.brand_assets import banamex_logo_png
 from multi_agent_framework.conversation_context import (
@@ -499,6 +501,61 @@ def show_error(error: Exception) -> None:
         )
 
 
+def processing_scope(
+    request: str, source_path: str | None, portfolio_path: str
+) -> dict[str, Any]:
+    payload = json.loads(request)
+    panel = payload.get("contexto_del_panel")
+    return {
+        "fuente_de_la_conversacion": source_path or "No especificada",
+        "cartera_disponible": portfolio_path,
+        "archivos_autorizados_incluidos": [
+            item["nombre"] for item in payload["archivos_adjuntos_autorizados"]
+        ],
+        "contexto_del_panel": panel,
+        "contexto_del_panel_recortado": payload["contexto_del_panel_recortado"],
+        "contenido_de_archivos_omitido": payload["contenido_de_archivos_omitido"],
+    }
+
+
+def render_call_metrics(calls: list[dict[str, Any]], scope: dict[str, Any]) -> None:
+    if not calls:
+        return
+    with st.expander("Métricas de llamadas a Ollama"):
+        st.caption(
+            "Tokens reportados por Ollama; tiempo transcurrido de cada solicitud HTTP. "
+            "El disco es el espacio usado en el sistema de archivos de la aplicación "
+            "al terminar cada llamada, no el consumo de la llamada ni del servidor remoto."
+        )
+        rows = []
+        for index, call in enumerate(calls, start=1):
+            prompt_tokens = call["prompt_tokens"]
+            response_tokens = call["response_tokens"]
+            disk_used = call["disk_used_bytes"]
+            rows.append({
+                "Llamada": index,
+                "Modelo": call["model"],
+                "Estado": "Completada" if call["completed"] else "Fallida",
+                "Tokens de entrada": str(prompt_tokens) if prompt_tokens is not None else "No disponible",
+                "Tokens de salida": str(response_tokens) if response_tokens is not None else "No disponible",
+                "Tokens totales": (
+                    str(prompt_tokens + response_tokens)
+                    if prompt_tokens is not None and response_tokens is not None
+                    else "No disponible"
+                ),
+                "Disco usado (GiB)": (
+                    f"{disk_used / 1024**3:.2f}" if disk_used is not None else "No disponible"
+                ),
+                "Tiempo (s)": f'{call["seconds"]:.2f}',
+            })
+        st.dataframe(rows, hide_index=True)
+        st.caption(
+            "Alcance de la solicitud completa; no implica que cada llamada haya "
+            "procesado todas las fuentes o filtros."
+        )
+        st.json(scope)
+
+
 def render_conversation(
     service: QueryService, state_key: str, *, dashboard_context: dict[str, Any] | None = None,
     source_path: str | None = None, widget_prefix: str | None = None,
@@ -578,6 +635,9 @@ def render_conversation(
                 _render_artifact_download(
                     message, index, prefix, source_id
                 )
+                render_call_metrics(
+                    message.get("ollama_calls", []), message.get("processing_scope", {})
+                )
 
     prompt = st.chat_input(
         "Pregunta sobre estas predicciones de morosidad" if cohort_chat else
@@ -610,9 +670,10 @@ def render_conversation(
         "source_id": source_id,
         "attachment_names": [file.name for file in files],
     })
+    scope = processing_scope(request, source_path, chroma_path)
     with st.chat_message("user"):
         st.markdown(prompt)
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant"), collect_call_metrics() as call_metrics:
         with st.spinner("Analizando tu consulta y preparando la respuesta..."):
             try:
                 result = asyncio.run(service.query(request))
@@ -628,6 +689,24 @@ def render_conversation(
                     not isinstance(call, dict) for call in tool_results
                 ):
                     raise ValueError("El agente devolvió resultados de herramientas no válidos.")
+                scope["consultas_herramientas"] = [
+                    {
+                        "herramienta": call.get("tool"),
+                        "filtros_y_periodos": {
+                            key: value for key, value in call.get("arguments", {}).items()
+                            if key in {
+                                "filters", "baseline_vintage", "comparison_vintage", "mob",
+                                "group_by", "metric", "limit", "minimum_accounts",
+                            }
+                        },
+                        "estado": (
+                            "error" if isinstance(call.get("result"), dict)
+                            and "error" in call["result"] else "resultado"
+                        ),
+                    }
+                    for call in tool_results
+                    if isinstance(call.get("arguments"), dict)
+                ]
                 if (
                     dashboard_context
                     and dashboard_context.get("tipo") == "prediccion_morosidad_cohortes"
@@ -808,6 +887,8 @@ def render_conversation(
                             call for call in tool_results if call.get("tool") in ANALYTICAL_TOOLS
                         ]
                     ),
+                    "ollama_calls": call_metrics,
+                    "processing_scope": scope,
                 }
                 if any(call.get("tool") in ANALYTICAL_TOOLS for call in tool_results):
                     message["validation_notice"] = (
@@ -910,6 +991,8 @@ def render_conversation(
                 )
             except (RuntimeError, ValueError, KeyError, requests.exceptions.RequestException) as error:
                 show_error(error)
+            finally:
+                render_call_metrics(call_metrics, scope)
 
 
 st.set_page_config(

@@ -30,6 +30,16 @@ Extracted text is limited to 6,000 characters and PDF extraction is limited to
 Attachments are not sent to Ollama until the user authorizes each file. The
 configured Ollama endpoint may be remote.
 
+Each answer in the main, dashboard, and cohort chats includes an expandable
+list of its Ollama calls, including any presentation-planning call. It shows
+Ollama's input and output token counts, elapsed HTTP request time, and the used
+space on the filesystem containing the app at the end of each call. Disk usage
+is a host-wide snapshot, not disk I/O attributable to the call or usage on a
+remote Ollama server. Missing measurements are marked unavailable. The
+request-level scope shows the available source, included authorized files,
+panel context, and tool filters; not every call processes every listed source.
+Metrics are retained with the conversation for the current session.
+
 ### Panel de cartera
 
 The dashboard reads the local aggregate collection and performs deterministic

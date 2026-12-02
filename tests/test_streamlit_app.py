@@ -1,10 +1,13 @@
 from pathlib import Path
+import asyncio
 import hashlib
 from io import BytesIO
 import json
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+import requests
 import streamlit as st
 import pandas as pd
 from openpyxl import load_workbook
@@ -14,6 +17,7 @@ from streamlit.testing.v1 import AppTest
 
 from fraud_detection.cohort.preprocessing import FEATURES, TARGET
 from multi_agent_framework.query_service import QueryService
+from multi_agent_framework.agentlib import ollama
 
 
 def _request_payload(query_call):
@@ -1543,6 +1547,127 @@ def test_cohort_chat_receives_ranked_predictions():
         ]
         assert "ordenadas de forma estable" in context["alcance"]
         assert any("mayor puntuación" in item.value for item in app.markdown)
+
+
+@pytest.mark.parametrize("view", ["chat", "dashboard", "cohort"])
+def test_call_metrics_are_shown_and_retained_in_each_chat(view):
+    st.cache_data.clear()
+    async def query(_service, _request):
+        await asyncio.to_thread(ollama.chat, [], modelo="orchestrator")
+        await asyncio.to_thread(ollama.chat, [], modelo="builder")
+        return {
+            "final_answer": "Respuesta.",
+            "research_findings": {"tool_results": [{
+                "tool": "portfolio_kpis",
+                "arguments": {"filters": {"vintage": 202401}},
+                "result": {},
+            }]},
+        }
+
+    async def presentation(_service, _question, _answer):
+        await asyncio.to_thread(ollama.chat, [], modelo="presentation")
+        return {
+            "title": "Resumen",
+            "slides": [
+                {"title": "Resultado", "bullets": ["Respuesta."]},
+                {"title": "Alcance", "bullets": ["Consulta."]},
+            ],
+        }
+
+    response = Mock()
+    response.json.return_value = {
+        "message": {"content": "ok"}, "prompt_eval_count": 10, "eval_count": 5,
+    }
+    rows = [{
+        "vintage": 202401, "mob": 0,
+        "metrics": {"delinquency_rate_amount": 0.1},
+        "measures": {"accounts": 5, "enrolled_amount": 100, "over30_amount": 10},
+        "row_count": 1,
+    }]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", query),
+        patch.object(QueryService, "create_presentation", presentation),
+        patch.object(QueryService, "get_dashboard_snapshot", new_callable=AsyncMock,
+                     return_value={
+                         "cohorts": rows,
+                         "dimensions": {"product": [], "channel": [], "strategy": []},
+                     }),
+        patch.object(ollama, "_config", return_value={"OLLAMA_MODEL": "default"}),
+        patch.object(ollama, "base_url", return_value="http://localhost:11434"),
+        patch.object(ollama.requests, "post", return_value=response),
+        patch.object(ollama.shutil, "disk_usage", return_value=Mock(used=2 * 1024**3)),
+        patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        if view == "chat":
+            app.button(key="home_chat").click().run()
+            state_key, input_key = "obsagent_messages", "chat_input"
+            question = "Crea una presentación PowerPoint"
+        elif view == "dashboard":
+            app.button(key="home_dashboard").click().run()
+            state_key, input_key = "dashboard_messages", "dashboard_chat_input"
+            question = "Explica el indicador"
+        else:
+            app.session_state["cohort_prediction_result"] = _cohort_prediction_result()
+            app.session_state["obsagent_tabs"] = "Predicción de morosidad"
+            app.run()
+            state_key, input_key = "cohort_messages", "cohort_chat_input"
+            question = "Explica las predicciones"
+        app.chat_input(key=input_key).set_value(question).run()
+        assert not app.exception
+        message = app.session_state[state_key][-1]
+        assert len(message["ollama_calls"]) == (3 if view == "chat" else 2)
+        assert message["processing_scope"]["consultas_herramientas"][0][
+            "filtros_y_periodos"
+        ] == {"filters": {"vintage": 202401}}
+        if view == "cohort":
+            assert message["processing_scope"]["contexto_del_panel"]["tipo"] == (
+                "prediccion_morosidad_cohortes"
+            )
+        elif view == "dashboard":
+            assert message["processing_scope"]["contexto_del_panel"]["resumen"]["cosecha"] is None
+        assert any(expander.label == "Métricas de llamadas a Ollama" for expander in app.expander)
+        metric_rows = next(
+            call.args[0] for call in reversed(dataframes.call_args_list)
+            if isinstance(call.args[0], list) and call.args[0]
+            and "Tokens totales" in call.args[0][0]
+        )
+        assert metric_rows[0]["Tokens totales"] == "15"
+        assert metric_rows[0]["Disco usado (GiB)"] == "2.00"
+        app.run()
+        assert not app.exception
+        assert any(expander.label == "Métricas de llamadas a Ollama" for expander in app.expander)
+        assert len(app.session_state[state_key][-1]["ollama_calls"]) == (3 if view == "chat" else 2)
+    st.cache_data.clear()
+
+
+def test_failed_ollama_call_displays_unavailable_metrics():
+    async def query(_service, _request):
+        await asyncio.to_thread(ollama.chat, [])
+
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", query),
+        patch.object(ollama, "_config", return_value={"OLLAMA_MODEL": "default"}),
+        patch.object(ollama, "base_url", return_value="http://localhost:11434"),
+        patch.object(ollama.requests, "post", side_effect=requests.exceptions.Timeout("timeout")),
+        patch.object(ollama.shutil, "disk_usage", side_effect=OSError("unavailable")),
+        patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input(key="chat_input").set_value("Hola").run()
+        assert not app.exception
+        assert any("timeout" in error.value for error in app.error)
+        rows = dataframes.call_args.args[0]
+        assert rows[0]["Estado"] == "Fallida"
+        assert rows[0]["Tokens totales"] == "No disponible"
+        assert rows[0]["Disco usado (GiB)"] == "No disponible"
 
 
 def test_cohort_tool_result_in_general_chat_keeps_delinquency_warning():
