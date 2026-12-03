@@ -1669,7 +1669,13 @@ def test_call_metrics_are_shown_and_retained_in_each_chat(view):
     response = Mock()
     response.json.return_value = {
         "message": {"content": "ok"}, "prompt_eval_count": 10, "eval_count": 5,
+        "load_duration": 250000000,
     }
+    tags = Mock()
+    tags.json.return_value = {"models": [
+        {"name": f"{model}:latest", "size": 2 * 1024**3}
+        for model in ("orchestrator", "builder", "presentation")
+    ]}
     rows = [{
         "vintage": 202401, "mob": 0,
         "metrics": {"delinquency_rate_amount": 0.1},
@@ -1689,7 +1695,7 @@ def test_call_metrics_are_shown_and_retained_in_each_chat(view):
         patch.object(ollama, "_config", return_value={"OLLAMA_MODEL": "default"}),
         patch.object(ollama, "base_url", return_value="http://localhost:11434"),
         patch.object(ollama.requests, "post", return_value=response),
-        patch.object(ollama.shutil, "disk_usage", return_value=Mock(used=2 * 1024**3)),
+        patch.object(ollama.requests, "get", return_value=tags),
         patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
         patch.object(st, "json", wraps=st.json) as render_json,
         patch.dict("os.environ", {"OBSAGENT_CHROMA_PATH": "/private/portfolio"}),
@@ -1732,7 +1738,8 @@ def test_call_metrics_are_shown_and_retained_in_each_chat(view):
             and "Tokens totales" in call.args[0][0]
         )
         assert metric_rows[0]["Tokens totales"] == "15"
-        assert metric_rows[0]["Disco usado (GiB)"] == "2.00"
+        assert metric_rows[0]["Tamaño del modelo (GiB)"] == "2.00"
+        assert metric_rows[0]["Carga del modelo (s)"] == "0.25"
         message["processing_scope"].update({
             "fuente_de_la_conversacion": "/private/portfolio",
             "cartera_disponible": "/private/portfolio",
@@ -1762,7 +1769,7 @@ def test_failed_ollama_call_displays_unavailable_metrics():
         patch.object(ollama, "_config", return_value={"OLLAMA_MODEL": "default"}),
         patch.object(ollama, "base_url", return_value="http://localhost:11434"),
         patch.object(ollama.requests, "post", side_effect=requests.exceptions.Timeout("timeout")),
-        patch.object(ollama.shutil, "disk_usage", side_effect=OSError("unavailable")),
+        patch.object(ollama.requests, "get") as get,
         patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
@@ -1774,7 +1781,9 @@ def test_failed_ollama_call_displays_unavailable_metrics():
         rows = dataframes.call_args.args[0]
         assert rows[0]["Estado"] == "Fallida"
         assert rows[0]["Tokens totales"] == "No disponible"
-        assert rows[0]["Disco usado (GiB)"] == "No disponible"
+        assert rows[0]["Tamaño del modelo (GiB)"] == "No disponible"
+        assert rows[0]["Carga del modelo (s)"] == "No disponible"
+        get.assert_not_called()
 
 
 def test_cohort_tool_result_in_general_chat_keeps_delinquency_warning():

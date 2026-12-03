@@ -531,14 +531,15 @@ def render_call_metrics(calls: list[dict[str, Any]], scope: dict[str, Any]) -> N
     with st.expander("Métricas de llamadas a Ollama"):
         st.caption(
             "Tokens reportados por Ollama; tiempo transcurrido de cada solicitud HTTP. "
-            "El disco es el espacio usado en el sistema de archivos de la aplicación "
-            "al terminar cada llamada, no el consumo de la llamada ni del servidor remoto."
+            "El tamaño del modelo es el reportado por el servidor Ollama, no el disco "
+            "consumido por la llamada. El tiempo de carga lo reporta Ollama para cada llamada."
         )
         rows = []
         for index, call in enumerate(calls, start=1):
             prompt_tokens = call["prompt_tokens"]
             response_tokens = call["response_tokens"]
-            disk_used = call["disk_used_bytes"]
+            model_size = call.get("model_size_bytes")
+            load_seconds = call.get("load_seconds")
             rows.append({
                 "Llamada": index,
                 "Modelo": call["model"],
@@ -550,8 +551,11 @@ def render_call_metrics(calls: list[dict[str, Any]], scope: dict[str, Any]) -> N
                     if prompt_tokens is not None and response_tokens is not None
                     else "No disponible"
                 ),
-                "Disco usado (GiB)": (
-                    f"{disk_used / 1024**3:.2f}" if disk_used is not None else "No disponible"
+                "Tamaño del modelo (GiB)": (
+                    f"{model_size / 1024**3:.2f}" if model_size is not None else "No disponible"
+                ),
+                "Carga del modelo (s)": (
+                    f"{load_seconds:.2f}" if load_seconds is not None else "No disponible"
                 ),
                 "Tiempo (s)": f'{call["seconds"]:.2f}',
             })
