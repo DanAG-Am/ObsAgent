@@ -18,6 +18,7 @@ from streamlit.testing.v1 import AppTest
 from fraud_detection.cohort.preprocessing import FEATURES, TARGET
 from multi_agent_framework.query_service import QueryService
 from multi_agent_framework.agentlib import ollama
+from multi_agent_framework.skill_guides import SKILL_FILES, available_skill_guides
 
 
 def _request_payload(query_call):
@@ -37,6 +38,82 @@ def test_database_path_is_not_exposed_in_sidebar():
     assert not any("ChromaDB" in text_input.label for text_input in app.text_input)
     init.assert_called_once()
     assert init.call_args.args[1] == "/private/portfolio"
+
+
+def test_database_path_is_not_exposed_in_connection_errors():
+    path = "/private/portfolio"
+    with (
+        patch.dict("os.environ", {"OBSAGENT_CHROMA_PATH": path}),
+        patch.object(QueryService, "__init__", side_effect=RuntimeError(f"Error en {path}")),
+    ):
+        app = AppTest.from_file(
+            str(Path(__file__).resolve().parents[1] / "streamlit_app.py"),
+            default_timeout=30,
+        ).run()
+
+    assert not app.exception
+    assert len(app.error) == 1
+    assert path not in app.error[0].value
+    assert "Error en" in app.error[0].value
+
+
+def test_capabilities_link_to_tool_documentation_and_available_guides():
+    tools = [
+        {"name": name, "description": "Descripción"}
+        for name in (
+            "portfolio_kpis", "cohort_curve", "kpis_by_dimension",
+            "vintage_comparison", "segment_ranking", "anomaly_candidates",
+            "predecir_morosidad", "validar_csv_local", "consultar_diccionario",
+            "consultar_skill",
+        )
+    ]
+    root = Path(__file__).resolve().parents[1]
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=tools),
+    ):
+        app = AppTest.from_file(str(root / "streamlit_app.py"), default_timeout=30).run()
+        app.button(key="home_capabilities").click().run()
+
+    assert not app.exception
+    assert all(expander.label != "Configuración de conexión" for expander in app.expander)
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    for tool in tools:
+        name = tool["name"]
+        assert f"`{name}`" in readme
+        assert any(
+            f"/README.md#agent-responsibilities:~:text={name})" in item.value
+            for item in app.markdown
+        )
+    for guide in available_skill_guides():
+        if guide["status"] != "missing":
+            path = SKILL_FILES[guide["name"]]
+            assert (root / "SKILLS" / path).is_file()
+            assert any(f"/SKILLS/{path})" in item.value for item in app.caption)
+
+
+def test_conversation_history_is_scrollable_with_input_outside_it():
+    result = {"final_answer": "Respuesta de prueba.", "research_findings": {"tool_results": []}}
+    with (
+        patch.object(QueryService, "__init__", return_value=None),
+        patch.object(QueryService, "available_tools", return_value=[]),
+        patch.object(QueryService, "query", new_callable=AsyncMock, return_value=result),
+        patch.object(st, "container", wraps=st.container) as container,
+    ):
+        app = AppTest.from_file(
+            str(Path(__file__).resolve().parents[1] / "streamlit_app.py"),
+            default_timeout=30,
+        ).run()
+        app.button(key="home_chat").click().run()
+        app.chat_input[0].set_value("Hola").run()
+        app.chat_input[0].set_value("Otra pregunta").run()
+
+    assert not app.exception
+    assert any(call.kwargs.get("height") == 400 for call in container.call_args_list)
+    assert [message.name for message in app.chat_message] == [
+        "user", "assistant", "user", "assistant",
+    ]
+    assert len(app.chat_input) == 1
 
 
 def test_dashboard_uses_available_filters_and_reuses_cohort_data():
@@ -1614,6 +1691,8 @@ def test_call_metrics_are_shown_and_retained_in_each_chat(view):
         patch.object(ollama.requests, "post", return_value=response),
         patch.object(ollama.shutil, "disk_usage", return_value=Mock(used=2 * 1024**3)),
         patch.object(st, "dataframe", wraps=st.dataframe) as dataframes,
+        patch.object(st, "json", wraps=st.json) as render_json,
+        patch.dict("os.environ", {"OBSAGENT_CHROMA_PATH": "/private/portfolio"}),
     ):
         app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
         app = AppTest.from_file(str(app_path), default_timeout=30).run()
@@ -1638,6 +1717,8 @@ def test_call_metrics_are_shown_and_retained_in_each_chat(view):
         assert message["processing_scope"]["consultas_herramientas"][0][
             "filtros_y_periodos"
         ] == {"filters": {"vintage": 202401}}
+        assert "fuente_de_la_conversacion" not in message["processing_scope"]
+        assert "cartera_disponible" not in message["processing_scope"]
         if view == "cohort":
             assert message["processing_scope"]["contexto_del_panel"]["tipo"] == (
                 "prediccion_morosidad_cohortes"
@@ -1652,8 +1733,19 @@ def test_call_metrics_are_shown_and_retained_in_each_chat(view):
         )
         assert metric_rows[0]["Tokens totales"] == "15"
         assert metric_rows[0]["Disco usado (GiB)"] == "2.00"
+        message["processing_scope"].update({
+            "fuente_de_la_conversacion": "/private/portfolio",
+            "cartera_disponible": "/private/portfolio",
+        })
+        render_json.reset_mock()
         app.run()
         assert not app.exception
+        assert render_json.call_args_list
+        for call in render_json.call_args_list:
+            rendered = json.dumps(call.args[0], ensure_ascii=False)
+            assert "/private/portfolio" not in rendered
+            assert "fuente_de_la_conversacion" not in rendered
+            assert "cartera_disponible" not in rendered
         assert any(expander.label == "Métricas de llamadas a Ollama" for expander in app.expander)
         assert len(app.session_state[state_key][-1]["ollama_calls"]) == (3 if view == "chat" else 2)
     st.cache_data.clear()

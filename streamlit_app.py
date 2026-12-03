@@ -8,6 +8,7 @@ import os
 import re
 from io import BytesIO
 from typing import Any
+from urllib.parse import quote
 
 import altair as alt
 import pandas as pd
@@ -54,8 +55,15 @@ from multi_agent_framework.response_charts import (
     vintage_bar_chart,
 )
 from multi_agent_framework.response_validation import ANALYTICAL_TOOLS, validate_portfolio_response
-from multi_agent_framework.skill_guides import available_skill_guides
+from multi_agent_framework.skill_guides import SKILL_FILES, available_skill_guides
 
+
+REPOSITORY_URL = "https://github.com/DanAG-Am/ObsAgent/blob/main"
+DOCUMENTED_TOOLS = {
+    "portfolio_kpis", "cohort_curve", "kpis_by_dimension", "vintage_comparison",
+    "segment_ranking", "anomaly_candidates", "predecir_morosidad",
+    "validar_csv_local", "consultar_diccionario", "consultar_skill",
+}
 
 KPI_LABELS = {
     KPIType.DELINQUENCY_RATE.value: "Tasa de morosidad (monto)",
@@ -488,7 +496,10 @@ def select_view(view: str) -> None:
 
 
 def show_error(error: Exception) -> None:
-    st.error(str(error))
+    message = str(error)
+    if chroma_path:
+        message = message.replace(chroma_path, "[ubicación de datos]")
+    st.error(message)
     if isinstance(error, requests.exceptions.RequestException):
         st.caption(
             "Verifica que Ollama esté disponible y que la URL y el modelo "
@@ -501,14 +512,10 @@ def show_error(error: Exception) -> None:
         )
 
 
-def processing_scope(
-    request: str, source_path: str | None, portfolio_path: str
-) -> dict[str, Any]:
+def processing_scope(request: str) -> dict[str, Any]:
     payload = json.loads(request)
     panel = payload.get("contexto_del_panel")
     return {
-        "fuente_de_la_conversacion": source_path or "No especificada",
-        "cartera_disponible": portfolio_path,
         "archivos_autorizados_incluidos": [
             item["nombre"] for item in payload["archivos_adjuntos_autorizados"]
         ],
@@ -553,7 +560,10 @@ def render_call_metrics(calls: list[dict[str, Any]], scope: dict[str, Any]) -> N
             "Alcance de la solicitud completa; no implica que cada llamada haya "
             "procesado todas las fuentes o filtros."
         )
-        st.json(scope)
+        st.json({
+            key: value for key, value in scope.items()
+            if key not in {"fuente_de_la_conversacion", "cartera_disponible"}
+        })
 
 
 def render_conversation(
@@ -615,8 +625,9 @@ def render_conversation(
                 wrap=True,
             )
 
+    history = st.container(height=400)
     for index, message in enumerate(messages):
-        with st.chat_message(message["role"]):
+        with history.chat_message(message["role"]):
             content = message["content"]
             if message["role"] == "assistant":
                 content = display_answer(content)
@@ -670,10 +681,10 @@ def render_conversation(
         "source_id": source_id,
         "attachment_names": [file.name for file in files],
     })
-    scope = processing_scope(request, source_path, chroma_path)
-    with st.chat_message("user"):
+    scope = processing_scope(request)
+    with history.chat_message("user"):
         st.markdown(prompt)
-    with st.chat_message("assistant"), collect_call_metrics() as call_metrics:
+    with history.chat_message("assistant"), collect_call_metrics() as call_metrics:
         with st.spinner("Analizando tu consulta y preparando la respuesta..."):
             try:
                 result = asyncio.run(service.query(request))
@@ -1071,10 +1082,6 @@ hero_slot.markdown(hero_markup, unsafe_allow_html=True)
 
 default_path = os.getenv("OBSAGENT_CHROMA_PATH", str(DEFAULT_CHROMA_PATH))
 chroma_path = default_path
-with st.sidebar:
-    st.divider()
-    with st.expander("Configuración de conexión"):
-        st.caption("Configura Ollama con CHAT_MODEL y OLLAMA_BASE_URL en .env.")
 
 try:
     service = get_service(chroma_path)
@@ -1183,7 +1190,13 @@ with capabilities_tab:
                         "y calcula los indicadores con los agregados de ChromaDB."
                     )
                     for tool in service.available_tools():
-                        st.markdown(f"**{TOOL_LABELS.get(tool['name'], tool['name'])}**")
+                        name = tool["name"]
+                        label = TOOL_LABELS.get(name, name)
+                        if name in DOCUMENTED_TOOLS:
+                            url = f"{REPOSITORY_URL}/README.md#agent-responsibilities:~:text={quote(name)}"
+                            st.markdown(f"**[{label}]({url})**")
+                        else:
+                            st.markdown(f"**{label}**")
                         st.caption(tool["description"])
     with right:
                 with st.container(border=True):
@@ -1211,7 +1224,12 @@ with capabilities_tab:
                                 "empty": "guía vacía",
                                 "missing": "guía ausente",
                             }[skill["status"]]
-                            st.caption(f'{SKILL_LABELS.get(skill["name"], skill["name"])}: {state}')
+                            name = skill["name"]
+                            label = SKILL_LABELS.get(name, name)
+                            if skill["status"] != "missing":
+                                url = f"{REPOSITORY_URL}/SKILLS/{quote(SKILL_FILES[name])}"
+                                label = f"[{label}]({url})"
+                            st.caption(f"{label}: {state}")
                     st.markdown("### :material/shield: Límites")
                     st.write(
                         "El modelo puede equivocarse, elegir una herramienta incorrecta "
