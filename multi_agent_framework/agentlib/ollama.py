@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -17,7 +16,6 @@ _AGENT_MODEL_VARIABLES = {
     "fraud": "OLLAMA_MODEL_FRAUD",
 }
 _CALL_METRICS = ContextVar("ollama_call_metrics", default=None)
-_APP_DISK_PATH = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 @contextmanager
@@ -29,6 +27,27 @@ def collect_call_metrics():
         yield calls
     finally:
         _CALL_METRICS.reset(token)
+
+
+def _model_size_bytes(url, model):
+    try:
+        response = requests.get(f"{url}/api/tags", timeout=2)
+        response.raise_for_status()
+        data = response.json()
+    except (requests.exceptions.RequestException, ValueError):
+        return None
+
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        return None
+    names = {model}
+    if ":" not in model.rsplit("/", 1)[-1]:
+        names.add(f"{model}:latest")
+    for entry in data["models"]:
+        if (isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                and entry["name"] in names):
+            size = entry.get("size")
+            return size if type(size) is int and size > 0 else None
+    return None
 
 
 def ruta_env():
@@ -377,17 +396,18 @@ def chat(mensajes, herramientas=None, temperatura=0.0, pensar=False, modelo=None
     finally:
         if calls is not None:
             elapsed = time.perf_counter() - start
-            try:
-                disk_used = shutil.disk_usage(_APP_DISK_PATH).used
-            except OSError:
-                disk_used = None
+            completed = isinstance(datos, dict)
+            load_duration = datos.get("load_duration") if completed else None
+            if type(load_duration) is not int or load_duration < 0:
+                load_duration = None
             calls.append({
                 "model": cuerpo["model"],
-                "prompt_tokens": datos.get("prompt_eval_count") if isinstance(datos, dict) else None,
-                "response_tokens": datos.get("eval_count") if isinstance(datos, dict) else None,
+                "prompt_tokens": datos.get("prompt_eval_count") if completed else None,
+                "response_tokens": datos.get("eval_count") if completed else None,
                 "seconds": elapsed,
-                "disk_used_bytes": disk_used,
-                "completed": isinstance(datos, dict),
+                "model_size_bytes": _model_size_bytes(url, cuerpo["model"]) if completed else None,
+                "load_seconds": load_duration / 1e9 if load_duration is not None else None,
+                "completed": completed,
             })
 
     # Ollama devuelve, junto al message, los contadores REALES de tokens de
