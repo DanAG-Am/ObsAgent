@@ -66,10 +66,10 @@ def tune_decision_tree(csv_path):
     # Select the best hyperparameters using the validation set.
     search.fit(X_search, y_search)
 
-    # Train the selected configuration using only the training set.
+    # Refit the selected configuration using training and validation data.
     best_model = build_pipeline()
     best_model.set_params(**search.best_params_)
-    best_model.fit(X_train, y_train)
+    best_model.fit(X_search, y_search)
 
     # Evaluate the final model on the untouched test set.
     predictions = best_model.predict(X_test)

@@ -146,6 +146,53 @@ def test_cohort_csv_predictor_uses_tuned_model_and_excludes_target():
     assert results["probability_delinquency_at_mob6"].tolist() == [0.2, 0.9]
 
 
+def test_cohort_tuning_refits_selected_model_on_training_and_validation(
+    monkeypatch, tmp_path
+):
+    from fraud_detection.cohort import tune
+
+    def row(accounts, strategy="train"):
+        return {
+            **{
+                feature: strategy if feature == "STRATEGY" else "train"
+                for feature in FEATURES
+                if feature != "ACCOUNTS"
+            },
+            "ACCOUNTS": accounts,
+        }
+
+    X_train = pd.DataFrame([row(1), row(2)], columns=FEATURES)
+    X_val = pd.DataFrame([row(3, "validation-only")], columns=FEATURES)
+    X_test = pd.DataFrame([row(4), row(5)], columns=FEATURES)
+    y_train = pd.Series([0, 1])
+    y_val = pd.Series([1])
+    y_test = pd.Series([0, 1])
+
+    class Search:
+        best_params_ = {"classifier__max_depth": 2}
+        best_score_ = 0.75
+
+        def fit(self, X, y):
+            assert len(X) == len(X_train) + len(X_val)
+            assert len(y) == len(y_train) + len(y_val)
+
+    monkeypatch.setattr(tune, "load_training_data", lambda _: None)
+    monkeypatch.setattr(
+        tune,
+        "split_data",
+        lambda _: (X_train, X_val, X_test, y_train, y_val, y_test),
+    )
+    monkeypatch.setattr(tune, "GridSearchCV", lambda **_: Search())
+    monkeypatch.setattr(tune, "MODEL_PATH", tmp_path / "model.joblib")
+    monkeypatch.setattr(tune.joblib, "dump", lambda *_: None)
+
+    model, _ = tune.tune_decision_tree("unused.csv")
+
+    encoder = model.named_steps["preprocessor"].named_transformers_["categorical"]
+    strategy_index = CATEGORICAL_FEATURES.index("STRATEGY")
+    assert "validation-only" in encoder.categories_[strategy_index]
+
+
 def test_cohort_decision_path_matches_tuned_tree_prediction():
     model = load_cohort_model()
     encoder = model.named_steps["preprocessor"].named_transformers_["categorical"]
