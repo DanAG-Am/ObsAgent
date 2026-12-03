@@ -39,15 +39,30 @@ def load_training_data(csv_path):
     return df
 
 
-def split_data(df, test_size=0.20, random_state=42):
-    """Split groups randomly while preserving class proportions."""
+
+def split_data(df, random_state=42):
+    """Split data into 60% train, 20% validation and 20% test."""
+
     X = df[FEATURES].copy()
     y = df[TARGET].copy()
 
-    return train_test_split(
+    # First: separate 20% for testing
+    X_train_val, X_test, y_train_val, y_test = train_test_split(
         X,
         y,
-        test_size=test_size,
+        test_size=0.20,
         random_state=random_state,
         stratify=y,
     )
+
+    # Second: separate 25% of the remaining 80% for validation
+    # This produces 20% validation and 60% training overall.
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_train_val,
+        y_train_val,
+        test_size=0.25,
+        random_state=random_state,
+        stratify=y_train_val,
+    )
+
+    return X_train, X_val, X_test, y_train, y_val, y_test

@@ -1,8 +1,12 @@
+
 """Hyperparameter tuning for the synthetic cohort decision tree."""
 
-import joblib
+from pathlib import Path
 
-from sklearn.model_selection import GridSearchCV
+import joblib
+import pandas as pd
+
+from sklearn.model_selection import GridSearchCV, PredefinedSplit
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -17,10 +21,28 @@ from fraud_detection.cohort.preprocessing import (
 from fraud_detection.cohort.train import build_pipeline
 
 
+MODEL_PATH = Path("models/cohort_decision_tree_tuned.joblib")
+
+
 def tune_decision_tree(csv_path):
+    """Tune the decision tree using a 60/20/20 data split."""
+
     df = load_training_data(csv_path)
 
-    X_train, X_test, y_train, y_test = split_data(df)
+    X_train, X_val, X_test, y_train, y_val, y_test = split_data(df)
+
+    # Combine training and validation data for GridSearchCV.
+    X_search = pd.concat([X_train, X_val], ignore_index=True)
+    y_search = pd.concat([y_train, y_val], ignore_index=True)
+
+    # -1: training observations
+    #  0: validation observations
+    test_fold = (
+        [-1] * len(X_train)
+        + [0] * len(X_val)
+    )
+
+    validation_split = PredefinedSplit(test_fold)
 
     pipeline = build_pipeline()
 
@@ -35,51 +57,82 @@ def tune_decision_tree(csv_path):
         estimator=pipeline,
         param_grid=param_grid,
         scoring="f1_macro",
-        cv=3,
+        cv=validation_split,
         n_jobs=-1,
         verbose=1,
+        refit=False,
     )
 
-    search.fit(X_train, y_train)
+    # Select the best hyperparameters using the validation set.
+    search.fit(X_search, y_search)
 
-    best_model = search.best_estimator_
+    # Train the selected configuration using only the training set.
+    best_model = build_pipeline()
+    best_model.set_params(**search.best_params_)
+    best_model.fit(X_train, y_train)
+
+    # Evaluate the final model on the untouched test set.
     predictions = best_model.predict(X_test)
+
+    print("\n========== DATA SPLIT ==========")
+    print(f"Training groups: {len(X_train)}")
+    print(f"Validation groups: {len(X_val)}")
+    print(f"Testing groups: {len(X_test)}")
 
     print("\n========== BEST PARAMETERS ==========")
     print(search.best_params_)
 
-    print("\n========== CROSS VALIDATION ==========")
-    print("Best CV macro F1:", search.best_score_)
+    print("\n========== VALIDATION ==========")
+    print(f"Best validation macro F1: {search.best_score_:.6f}")
 
     print("\n========== TEST METRICS ==========")
-    print("Accuracy:", accuracy_score(y_test, predictions))
-    print("Precision:", precision_score(y_test, predictions))
-    print("Recall:", recall_score(y_test, predictions))
-    print("Macro F1:", f1_score(y_test, predictions, average="macro"))
-    print("Class 1 F1:", f1_score(y_test, predictions))
+    print(f"Accuracy: {accuracy_score(y_test, predictions):.6f}")
+    print(
+        f"Precision: "
+        f"{precision_score(y_test, predictions, zero_division=0):.6f}"
+    )
+    print(
+        f"Recall: "
+        f"{recall_score(y_test, predictions, zero_division=0):.6f}"
+    )
+    print(
+        f"Macro F1: "
+        f"{f1_score(y_test, predictions, average='macro'):.6f}"
+    )
+    print(
+        f"Class 1 F1: "
+        f"{f1_score(y_test, predictions, pos_label=1):.6f}"
+    )
 
     tree = best_model.named_steps["classifier"]
 
     print("\n========== TREE COMPLEXITY ==========")
-    print("Depth:", tree.get_depth())
-    print("Leaves:", tree.get_n_leaves())
+    print(f"Depth: {tree.get_depth()}")
+    print(f"Leaves: {tree.get_n_leaves()}")
 
-    joblib.dump(
-        best_model,
-        "models/cohort_decision_tree_tuned.joblib",
-    )
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(best_model, MODEL_PATH)
 
-    print("\nTuned model saved successfully.")
+    print(f"\nTuned model saved at: {MODEL_PATH}")
 
     results = {
         "y_test": y_test,
         "y_pred": predictions,
         "X_test": X_test,
         "train_size": len(X_train),
+        "validation_size": len(X_val),
         "test_size": len(X_test),
         "best_params": search.best_params_,
-        "cv_macro_f1": search.best_score_,
-        "model_path": "models/cohort_decision_tree_tuned.joblib",
+        "validation_macro_f1": search.best_score_,
+        "test_accuracy": accuracy_score(y_test, predictions),
+        "test_precision": precision_score(
+            y_test, predictions, zero_division=0
+        ),
+        "test_recall": recall_score(
+            y_test, predictions, zero_division=0
+        ),
+        "test_macro_f1": f1_score(y_test, predictions, average="macro"),
+        "model_path": str(MODEL_PATH),
     }
 
     return best_model, results
