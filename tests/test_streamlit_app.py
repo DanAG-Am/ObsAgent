@@ -24,6 +24,21 @@ def _request_payload(query_call):
     return json.loads(query_call.args[0])
 
 
+def test_database_path_is_not_exposed_in_sidebar():
+    with (
+        patch.dict("os.environ", {"OBSAGENT_CHROMA_PATH": "/private/portfolio"}),
+        patch.object(QueryService, "__init__", autospec=True, return_value=None) as init,
+        patch.object(QueryService, "available_tools", return_value=[]),
+    ):
+        app_path = Path(__file__).resolve().parents[1] / "streamlit_app.py"
+        app = AppTest.from_file(str(app_path), default_timeout=30).run()
+
+    assert not app.exception
+    assert not any("ChromaDB" in text_input.label for text_input in app.text_input)
+    init.assert_called_once()
+    assert init.call_args.args[1] == "/private/portfolio"
+
+
 def test_dashboard_uses_available_filters_and_reuses_cohort_data():
     rows = [
         {

@@ -204,8 +204,8 @@ Open the local URL printed by Streamlit.
   users until error handling is sanitized.
 
 By default, Streamlit reads `ChromaDB/chroma_data`. Set
-`OBSAGENT_CHROMA_PATH` or enter another directory in the sidebar before use.
-The directory must contain both required collections.
+`OBSAGENT_CHROMA_PATH` to use another directory before starting the app. The
+directory must contain both required collections.
 
 For backup and recovery, see
 [ChromaDB/README.md](./ChromaDB/README.md#back-up-and-restore).

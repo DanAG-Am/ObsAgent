@@ -1070,15 +1070,9 @@ hero_slot = st.empty()
 hero_slot.markdown(hero_markup, unsafe_allow_html=True)
 
 default_path = os.getenv("OBSAGENT_CHROMA_PATH", str(DEFAULT_CHROMA_PATH))
+chroma_path = default_path
 with st.sidebar:
     st.divider()
-    st.subheader("Origen de datos")
-    chroma_path = st.text_input(
-        "Directorio de ChromaDB",
-        value=default_path,
-        help="Directorio con base_cards_sintetica y su colección de agregados.",
-    )
-    st.caption("Usa un directorio local de ChromaDB con las dos colecciones requeridas.")
     with st.expander("Configuración de conexión"):
         st.caption("Configura Ollama con CHAT_MODEL y OLLAMA_BASE_URL en .env.")
 

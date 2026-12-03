@@ -19,9 +19,10 @@ For setup and runnable commands, see [set_up.md](./set_up.md).
 | Panel de cartera | Deterministic dashboard queries and dashboard chat |
 | Predicción de morosidad | Tuned cohort decision tree and downloadable predictions |
 
-The sidebar accepts a custom ChromaDB directory. The app creates
-`QueryService(chroma_path)`, cached by the Streamlit data-resource cache.
-Dashboard snapshots and cohorts are cached separately for five minutes.
+The app reads the ChromaDB directory from `OBSAGENT_CHROMA_PATH` (defaulting to
+`ChromaDB/chroma_data`) and creates `QueryService(chroma_path)`, cached by the
+Streamlit data-resource cache. Dashboard snapshots and cohorts are cached
+separately for five minutes.
 
 ## Core components
 

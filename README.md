@@ -88,8 +88,8 @@ The application requires two ChromaDB collections:
 - `base_cards_sintetica_aggregates`: materialized records used by deterministic
   KPI and ranking queries.
 
-The default store is `ChromaDB/chroma_data`. Set `OBSAGENT_CHROMA_PATH` or
-enter another directory in the sidebar to use a different local store.
+The default store is `ChromaDB/chroma_data`. Set `OBSAGENT_CHROMA_PATH` to use
+a different local store.
 
 Provide the source CSV at:
 

@@ -12,8 +12,7 @@ queries.
 | `base_cards_sintetica_aggregates` | One row per vintage, MOB, product, channel, strategy, segment, age band, and score band |
 
 The application requires both collections. The default store is
-`ChromaDB/chroma_data/`. Set `OBSAGENT_CHROMA_PATH` or enter a directory in the
-Streamlit sidebar to use another store.
+`ChromaDB/chroma_data/`. Set `OBSAGENT_CHROMA_PATH` to use another store.
 
 ## Create the environment
 
@@ -146,8 +145,8 @@ For Windows PowerShell:
 `get_collection` fails if a collection is missing. A successful setup should
 list both collection names and non-zero counts.
 
-For a custom store, replace `ChromaDB/chroma_data` with the exact
-`OBSAGENT_CHROMA_PATH` or sidebar directory.
+For a custom store, replace `ChromaDB/chroma_data` with the exact path set in
+`OBSAGENT_CHROMA_PATH`.
 
 ## Deterministic queries
 
